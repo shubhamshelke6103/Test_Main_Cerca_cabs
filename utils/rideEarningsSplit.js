@@ -8,7 +8,8 @@ function computeRideEarningsSplit (grossFare) {
     return { platformFee: 0, driverEarning: 0, grossFare: 0 }
   }
 
-  const platformFee = 5 + ((g - 100) / 100)
+  // The platform cannot take more than the fare on very short rides.
+  const platformFee = Math.min(g, 5 + ((g - 100) / 100))
   const driverEarning = g - platformFee
 
   return {

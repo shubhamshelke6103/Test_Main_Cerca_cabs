@@ -3119,16 +3119,25 @@ const markCashCollected = async (req, res) => {
         const AdminEarnings = require('../../Models/Admin/adminEarnings.model');
         const earning = await AdminEarnings.findOne({ rideId: rideId });
         if (earning) {
+            // Older upserts could persist a fee above the fare without validation.
+            // Repair those rows so retrying cash collection can save successfully.
+            if (earning.driverEarning < 0 || earning.platformFee > earning.grossFare) {
+                const split = computeRideEarningsSplit(earning.grossFare);
+                earning.platformFee = split.platformFee;
+                earning.driverEarning = split.driverEarning;
+            }
             earning.paymentStatus = 'completed';
             earning.riderFundsStatus = 'captured';
             earning.paymentMethodSnapshot = 'CASH';
-            earning.cashPlatformReceivable = {
-                amount: Math.round((earning.platformFee || 0) * 100) / 100,
-                status: 'outstanding',
-                collectedAt: null,
-                collectedBy: null,
-                notes: null,
-            };
+            if (earning.cashPlatformReceivable?.status !== 'settled') {
+                earning.cashPlatformReceivable = {
+                    amount: Math.round((earning.platformFee || 0) * 100) / 100,
+                    status: 'outstanding',
+                    collectedAt: null,
+                    collectedBy: null,
+                    notes: null,
+                };
+            }
             earning.driverPayoutEligible = false;
             await earning.save();
         }
