@@ -1,7 +1,7 @@
 const { normalizeMobileForMsg91 } = require('./msg91Otp.service')
 const { normalizeMobileDigits } = require('./contactValidation')
 
-const DEFAULT_BYPASS_NUMBERS = ['8007477149', '9403884093']
+const DEFAULT_BYPASS_NUMBERS = ['8007477149', '9403884095']
 
 const getBypassNumbers = () => {
   const envConfig = process.env.OTP_BYPASS_PHONE_NUMBERS
@@ -22,13 +22,7 @@ const getBypassNumbers = () => {
   return [...DEFAULT_BYPASS_NUMBERS]
 }
 
-/**
- * Checks if the given mobile number matches any of the OTP bypass numbers.
- * Supports various formats: 10 digits, +91XXXXXXXXXX, 91XXXXXXXXXX, 0XXXXXXXXXX.
- *
- * @param {string|number} rawPhone - The mobile number to check
- * @returns {boolean}
- */
+
 const isOtpBypassNumber = rawPhone => {
   if (!rawPhone) return false
 
@@ -46,13 +40,7 @@ const isOtpBypassNumber = rawPhone => {
   return getBypassNumbers().includes(local)
 }
 
-/**
- * Checks if an incoming Express request contains a mobile number matching the OTP bypass whitelist.
- * Inspects body and query parameters: phoneNumber, phone, mobile.
- *
- * @param {import('express').Request} req - The Express request object
- * @returns {boolean}
- */
+
 const isOtpBypassRequest = req => {
   if (!req) return false
 
