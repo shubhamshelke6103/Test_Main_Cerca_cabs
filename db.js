@@ -1,7 +1,6 @@
 const mongoose = require('mongoose');
 const logger = require('./utils/logger');
 
-const mongoUri = process.env.MONGODB_URI;
 
 mongoose.connection.on('connected', () => {
     logger.info('🟢 MongoDB connected');
@@ -17,7 +16,8 @@ mongoose.connection.on('disconnected', () => {
 
 const connectDB = async () => {
     try {
-        if (!mongoUri) throw new Error('MONGODB_URI is required');
+        const mongoUri = process.env.MONGODB_URI;
+        if (!mongoUri) throw new Error('MONGODB_URI is required. Set it in .env (for local dev replica set: mongodb://127.0.0.1:27017/cerca?replicaSet=cercaLocal)');
         await mongoose.connect(mongoUri, {
             useNewUrlParser: true,
             useUnifiedTopology: true,
