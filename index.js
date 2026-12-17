@@ -100,6 +100,7 @@ app.use('/users', require('./Routes/User/user.routes'))
 app.use('/users', require('./Routes/User/wallet.routes'))
 app.use('/users', require('./Routes/User/referral.routes'))
 app.use('/users', require('./Routes/User/support.routes'))
+app.use('/api/user', require('./Routes/User/paymentHistory.routes'))
 
 app.use('/drivers', require('./Routes/Driver/driver.routes'))
 app.use('/drivers', require('./Routes/Driver/earnings.routes'))

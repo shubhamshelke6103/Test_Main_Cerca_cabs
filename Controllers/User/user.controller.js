@@ -24,9 +24,7 @@ const asyncHandler = require('../../utils/errors/asyncHandler')
 const PRIVACY_POLICY_VERSION =
   process.env.PRIVACY_POLICY_VERSION || '2026-03-23'
 const PRIVACY_POLICY_URL = process.env.PRIVACY_POLICY_URL || '/privacy-policy'
-const JWT_SECRET =
-  process.env.JWT_SECRET ||
-  '@#@!#@dasd4234jkdh3874#$@#$#$@#$#$dkjashdlk$#442343%#$%f34234T$vtwefcEC$%'
+const { JWT_SECRET } = require('../../utils/userAuth')
 
 const parseBoolean = value => {
   if (typeof value === 'boolean') return value

@@ -140,6 +140,17 @@ async function finalizeRidePayment (rideId, options = {}) {
   }
 
   completedRide = await Ride.findById(rideId).populate('rider driver')
+  if (completedRide) {
+    try {
+      await require('../invoice.service').ensureInvoiceForRide(
+        rideId,
+        completedRide,
+        { snapshotCurrentDriver: true }
+      )
+    } catch (invoiceError) {
+      logger.warn(`invoice generation failed for ride ${rideId}: ${invoiceError.message}`)
+    }
+  }
   const fare = Number(completedRide?.fare || 0)
   const requiresOnlinePayment =
     completedRide &&

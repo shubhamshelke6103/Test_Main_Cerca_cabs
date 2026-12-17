@@ -581,6 +581,7 @@ rideSchema.pre('validate', function (next) {
 ===================================================== */
 
 rideSchema.index({ status: 1, createdAt: -1 })
+rideSchema.index({ rider: 1, status: 1, actualEndTime: -1 })
 rideSchema.index({ rideType: 1, scheduleType: 1, status: 1, scheduledAt: 1 })
 rideSchema.index({
   rider: 1,

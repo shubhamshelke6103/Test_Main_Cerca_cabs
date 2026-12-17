@@ -29,11 +29,43 @@ async function handleCustomerEvent(body) {
   const refund = body.payload?.refund?.entity;
   const Ride = require('../Models/Driver/ride.model');
   if (body.event === 'refund.processed' && refund) {
+    if (!refund.payment_id) {
+      throw new AppError('Refund payment reference is missing', 400, {
+        code: 'REFUND_PAYMENT_REFERENCE_MISSING'
+      });
+    }
     const ride = await Ride.findOne({ razorpayPaymentId: refund.payment_id });
     if (!ride) return;
     const gateway = dues.getRazorpayInstance();
     if (!gateway) throw new AppError('Gateway unavailable', 503);
     const captured = await gateway.payments.fetch(refund.payment_id);
+    const refundedAmount = Number(captured.amount_refunded);
+    if (
+      (captured.status !== 'captured' && captured.status !== 'refunded') ||
+      !Number.isFinite(refundedAmount) ||
+      refundedAmount <= 0 ||
+      refundedAmount > Number(captured.amount)
+    ) {
+      throw new AppError('Refund verification failed', 400, { code: 'REFUND_VERIFICATION_FAILED' });
+    }
+    const refundAmount = refundedAmount / 100;
+    const rideTotal = Number(
+      ride.fare !== null && ride.fare !== undefined
+        ? ride.fare
+        : ride.fareBreakdown?.finalFare || 0
+    );
+    const isFullRideRefund = rideTotal > 0 && refundAmount >= rideTotal;
+    await Ride.updateOne(
+      { _id: ride._id },
+      {
+        $set: {
+          refundAmount,
+          paymentStatus: isFullRideRefund ? 'refunded' : 'partial',
+          razorpayRefundId: refund.id,
+          razorpayRefundStatus: refund.status
+        }
+      }
+    );
     const Earning = require('../Models/Admin/adminEarnings.model');
     // Existing cancellation services already calculate retained earnings. General
     // partial refunds need a reviewed driver-share decision, so withhold credit.
