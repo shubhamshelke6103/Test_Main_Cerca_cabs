@@ -106,6 +106,18 @@ const SettingsSchema = new mongoose.Schema({
         },
         processingDays: { type: Number, default: 3 }, // Business days
     },
+    driverSettlementConfigurations: {
+        enabled: { type: Boolean, default: true },
+        autoAdjustmentEnabled: { type: Boolean, default: true },
+        onlinePaymentEnabled: { type: Boolean, default: true },
+        partialPaymentAllowed: { type: Boolean, default: true },
+        minimumPaymentAmount: { type: Number, default: 1, min: 1 },
+        reminderThreshold: { type: Number, default: 500, min: 0 },
+        outstandingLimit: { type: Number, default: 1000, min: 0 },
+        gracePeriodDays: { type: Number, default: 3, min: 0 },
+        reminderIntervalHours: { type: Number, default: 24, min: 1 },
+        restrictNewRidesOnOverdue: { type: Boolean, default: false },
+    },
     /** Rider app + socket behaviour for prepaid flows */
     paymentFeatures: {
         prepaidWalletEnabled: { type: Boolean, default: true },

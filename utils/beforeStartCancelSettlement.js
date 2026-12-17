@@ -62,7 +62,7 @@ function walletBalanceAfterBeforeStartCancel (W_current, Pw, { use_w, shortfall 
 }
 
 function computePlatformSplitFromGrossFare (grossFare, pricingConfigurations) {
-  return computeRideEarningsSplit(grossFare)
+  return computeRideEarningsSplit(grossFare, pricingConfigurations)
 }
 
 module.exports = {

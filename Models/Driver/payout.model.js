@@ -7,6 +7,13 @@ const { Schema, model } = mongoose;
  * @purpose  Track driver payout requests and history
  */
 const payoutSchema = new Schema({
+  allocationVersion: Number,
+  idempotencyKey: String,
+  allocations: [{
+    earningId: { type: Schema.Types.ObjectId, ref: 'AdminEarnings', required: true },
+    rideId: { type: Schema.Types.ObjectId, ref: 'Ride', required: true },
+    amountPaise: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  }],
   driver: {
     type: Schema.Types.ObjectId,
     ref: 'Driver',
@@ -117,6 +124,7 @@ const payoutSchema = new Schema({
 payoutSchema.index({ driver: 1, status: 1, requestedAt: -1 });
 payoutSchema.index({ status: 1, requestedAt: -1 });
 payoutSchema.index({ transactionReference: 1 });
+payoutSchema.index({ idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 
 // Virtual: Check if payout can be cancelled
 payoutSchema.virtual('canCancel').get(function() {

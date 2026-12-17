@@ -100,7 +100,8 @@ const getDriverEarnings = async (req, res) => {
     const sortOrder = order === 'asc' ? 1 : -1;
     const sortObj = { [sortField]: sortOrder };
     
-    // Get earnings from AdminEarnings
+    const ledgerAllTime = await fetchDriverNetSettlement(driverId);
+    // Get earnings after reconciliation so dashboard fields share a balance.
     const earnings = await AdminEarnings.find(dateFilter)
       .populate('rideId', 'fare tips discount distanceInKm pickupAddress dropoffAddress paymentMethod paymentStatus')
       .populate('riderId', 'fullName')
@@ -415,7 +416,6 @@ const getDriverEarnings = async (req, res) => {
     
     monthlyBreakdown.sort((a, b) => a.month.localeCompare(b.month));
 
-    const ledgerAllTime = await fetchDriverNetSettlement(driverId);
 
     // Recent rides (last 10)
     const recentRides = earnings.slice(0, 10).map(earning => {
@@ -494,10 +494,12 @@ const getDriverEarnings = async (req, res) => {
           payoutableAmount: ledgerAllTime.payoutableAmount,
           cashOwedToPlatformAllTime:
             ledgerAllTime.cashOwedToPlatformTotal,
+          availableOnlineEarnings: ledgerAllTime.availableOnlineEarnings ?? ledgerAllTime.onlineCreditInNet ?? 0,
+          reservedPayoutAmount: ledgerAllTime.reservedPayoutAmount ?? 0,
           tipsIncludedInNetAllTime: ledgerAllTime.tipsIncludedInNet,
         },
         commission: {
-          platformFeeFormula: '5 + ((fare - 100) / 100)',
+          platformFeeFormula: 'fare * pricingConfigurations.platformFees / 100',
           driverEarningFormula: 'fare - platformFee',
         },
         breakdown: {
@@ -627,6 +629,7 @@ const getCashOwedSummary = async (req, res) => {
       });
     }
 
+    await require('../../utils/driverAutoSettlement.service').processAutomaticAdjustment(driverId);
     const rows = await AdminEarnings.find({
       driverId,
       'cashPlatformReceivable.status': 'outstanding',
@@ -680,6 +683,7 @@ const createPayCashDuesOrder = async (req, res) => {
       driverId,
       amount,
       earningId,
+      idempotencyKey: req.headers['idempotency-key'],
     });
 
     res.status(200).json({

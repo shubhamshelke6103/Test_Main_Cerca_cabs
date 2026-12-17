@@ -1,9 +1,7 @@
 const mongoose = require('mongoose');
 const logger = require('./utils/logger');
 
-const mongoUri = process.env.MONGODB_URI ||
-    // "mongodb+srv://cercacars:8UJAiLQ4bGkTBIat@cluster0.bvbsosh.mongodb.net/demo_Cerca_API?retryWrites=true&w=majority&appName=Cluster0";
-    "mongodb+srv://cercacabservices_db_user:ECERfkDQBPE0DC1x@cluster0.2pi81jm.mongodb.net/cerca"
+const mongoUri = process.env.MONGODB_URI;
 
 mongoose.connection.on('connected', () => {
     logger.info('🟢 MongoDB connected');
@@ -19,6 +17,7 @@ mongoose.connection.on('disconnected', () => {
 
 const connectDB = async () => {
     try {
+        if (!mongoUri) throw new Error('MONGODB_URI is required');
         await mongoose.connect(mongoUri, {
             useNewUrlParser: true,
             useUnifiedTopology: true,

@@ -4,16 +4,13 @@ const logger = require('../utils/logger');
 const { syncAdminEarningsAfterRidePaid } = require('../utils/adminEarningsSettlement');
 
 // Live keys (default fallback)
-const key = process.env.RAZORPAY_ID || "rzp_live_S6q5OGF0WYChTn";
-const secret = process.env.RAZORPAY_SECRET || "EZv5VecWiWi0FLyffYLDTM3H";
+const key = process.env.RAZORPAY_ID;
+const secret = process.env.RAZORPAY_SECRET;
 // Test keys (commented out for production)
-// const key = process.env.RAZORPAY_ID || "rzp_test_Rp3ejYlVfY449V";
-// const secret = process.env.RAZORPAY_SECRET || "FORM4hrZrQO8JFIiYsQSC83N";
+// const key = process.env.RAZORPAY_ID;
+// const secret = process.env.RAZORPAY_SECRET;
 
-var instance = new razorpay({
-    key_id: key,
-    key_secret: secret,
-});
+var instance = key && secret ? new razorpay({ key_id: key, key_secret: secret }) : null;
 
 // Initiate payment request
 const initiatePayment = async (req, res) => {
@@ -79,122 +76,7 @@ const initiatePayment = async (req, res) => {
  * Handle Razorpay webhook events
  * POST /api/v1/payment/webhook
  */
-const handleRazorpayWebhook = async (req, res) => {
-  try {
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || '';
-    const signature = req.headers['x-razorpay-signature'];
-    
-    // If webhook secret is configured, verify signature
-    // Note: For proper signature verification, you may need to use raw body
-    // For now, we'll skip signature verification if secret is not set
-    if (webhookSecret && signature) {
-      // Signature verification would require raw body buffer
-      // For production, consider using express.raw() middleware for webhook route
-      logger.info('Webhook signature verification skipped (requires raw body)');
-      // In production, implement proper signature verification with raw body
-    }
-
-    const event = req.body.event;
-    const payment = req.body.payload?.payment?.entity;
-
-    if (!event || !payment) {
-      logger.warn('Invalid webhook payload structure');
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid webhook payload'
-      });
-    }
-
-    logger.info(`Razorpay webhook received - Event: ${event}, Payment ID: ${payment.id}`);
-
-    // Handle payment captured/authorized events
-    if (event === 'payment.captured' || event === 'payment.authorized') {
-      const paymentId = payment.id;
-      const amount = payment.amount / 100; // Convert from paise to rupees
-      const userId = payment.notes?.userId;
-      const rideId = payment.notes?.rideId;
-      const isWalletTopUp = payment.notes?.type === 'wallet_topup';
-
-      if (isWalletTopUp && userId) {
-        // Handle wallet top-up
-        const User = require('../Models/User/user.model');
-        const WalletTransaction = require('../Models/User/walletTransaction.model');
-        
-        const user = await User.findById(userId);
-        if (user) {
-          const balanceBefore = user.walletBalance || 0;
-          const balanceAfter = balanceBefore + amount;
-
-          // Create wallet transaction
-          await WalletTransaction.create({
-            user: userId,
-            transactionType: 'TOP_UP',
-            amount: amount,
-            balanceBefore,
-            balanceAfter,
-            paymentGatewayTransactionId: paymentId,
-            paymentMethod: 'RAZORPAY',
-            status: 'COMPLETED',
-            description: `Wallet top-up of ₹${amount}`,
-          });
-
-          // Update user wallet balance
-          user.walletBalance = balanceAfter;
-          await user.save();
-
-          logger.info(`Wallet top-up successful - User: ${userId}, Amount: ₹${amount}, New Balance: ₹${balanceAfter}`);
-        }
-      } else if (rideId) {
-        // Handle ride payment confirmation
-        const Ride = require('../Models/Driver/ride.model');
-        const ride = await Ride.findById(rideId);
-        if (ride) {
-          ride.paymentStatus = 'completed';
-          ride.razorpayPaymentId = paymentId;
-          ride.transactionId = paymentId;
-          await ride.save();
-
-          await syncAdminEarningsAfterRidePaid(rideId).catch((err) =>
-            logger.warn(`syncAdminEarningsAfterRidePaid webhook ${rideId}: ${err.message}`)
-          );
-
-          logger.info(`Ride payment confirmed - Ride: ${rideId}, Payment ID: ${paymentId}`);
-        }
-      }
-    }
-
-    // Handle payment failed event
-    if (event === 'payment.failed') {
-      const paymentId = payment.id;
-      const rideId = payment.notes?.rideId;
-
-      if (rideId) {
-        const Ride = require('../Models/Driver/ride.model');
-        const ride = await Ride.findById(rideId);
-        if (ride) {
-          ride.paymentStatus = 'failed';
-          await ride.save();
-
-          logger.warn(`Ride payment failed - Ride: ${rideId}, Payment ID: ${paymentId}`);
-        }
-      }
-    }
-
-    // Always return 200 to acknowledge webhook receipt
-    res.status(200).json({
-      success: true,
-      message: 'Webhook processed successfully'
-    });
-  } catch (error) {
-    logger.error('Error processing Razorpay webhook:', error);
-    // Still return 200 to prevent Razorpay from retrying
-    res.status(200).json({
-      success: false,
-      message: 'Webhook received but processing failed',
-      error: error.message
-    });
-  }
-};
+const handleRazorpayWebhook = require('../utils/razorpayWebhook.service').handleWebhook;
 
 /**
  * Create Razorpay order for ride payment (post-ride)
@@ -365,7 +247,7 @@ const verifyRidePayment = async (req, res) => {
     const payment = await instance.payments.fetch(razorpay_payment_id);
 
     // Verify payment status
-    if (payment.status !== 'captured' && payment.status !== 'authorized') {
+    if (payment.status !== 'captured') {
       return res.status(400).json({
         success: false,
         message: `Payment not completed. Status: ${payment.status}`
@@ -387,7 +269,7 @@ const verifyRidePayment = async (req, res) => {
     }
     const rideFare = payable.amount;
 
-    if (Math.abs(paymentAmount - rideFare) > 0.01) {
+    if (payment.currency !== 'INR' || payment.order_id !== razorpay_order_id || payment.amount !== Math.round(rideFare * 100) || (await require('../Models/Driver/driverSettlement.model').exists({ razorpayOrderId: payment.order_id }))) {
       logger.warn(`Payment amount mismatch - Payment: ₹${paymentAmount}, Ride Fare: ₹${rideFare}`);
       return res.status(400).json({
         success: false,

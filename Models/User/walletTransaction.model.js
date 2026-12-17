@@ -126,6 +126,10 @@ walletTransactionSchema.index({ transactionType: 1, createdAt: -1 });
 walletTransactionSchema.index({ status: 1, createdAt: -1 });
 walletTransactionSchema.index({ relatedRide: 1 });
 walletTransactionSchema.index({ paymentGatewayTransactionId: 1 });
+walletTransactionSchema.index({ paymentGatewayTransactionId: 1 }, {
+  name: 'unique_completed_wallet_topup_payment', unique: true,
+  partialFilterExpression: { transactionType: 'TOP_UP', status: 'COMPLETED', paymentGatewayTransactionId: { $type: 'string' } },
+});
 
 // Virtual for transaction direction (credit/debit)
 walletTransactionSchema.virtual('isCredit').get(function() {

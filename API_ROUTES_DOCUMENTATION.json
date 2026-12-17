@@ -1016,6 +1016,148 @@
               }
             }
           }
+        },
+        {
+          "method": "GET",
+          "path": "/drivers/:driverId/earnings/cash-owed-summary",
+          "controller": "getCashOwedSummary",
+          "description": "Reconcile automatic adjustments and return remaining outstanding company dues",
+          "parameters": {
+            "path": {
+              "driverId": { "type": "string", "required": true, "description": "Driver MongoDB ObjectId" }
+            }
+          },
+          "requestBody": null,
+          "response": {
+            "success": {
+              "status": 200,
+              "body": { "success": true, "data": { "totalOutstanding": "number", "count": "number", "items": ["Array"] } }
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/drivers/:driverId/earnings/pay-cash-dues/create-order",
+          "controller": "createPayCashDuesOrder",
+          "description": "Create Razorpay order for remaining driver company dues after automatic adjustment",
+          "parameters": {
+            "path": {
+              "driverId": { "type": "string", "required": true, "description": "Driver MongoDB ObjectId" }
+            }
+          },
+          "requestBody": {
+            "contentType": "application/json",
+            "optional": ["amount", "earningId"],
+            "schema": { "amount": "number (INR, optional)", "earningId": "string (ObjectId, optional)" }
+          },
+          "response": {
+            "success": {
+              "status": 200,
+              "body": { "success": true, "data": { "settlementId": "string", "orderId": "string", "amount": "number", "amountInPaise": "number", "currency": "INR", "key": "string" } }
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/drivers/:driverId/earnings/pay-cash-dues/verify",
+          "controller": "verifyPayCashDues",
+          "description": "Verify Razorpay signature and captured payment and settle outstanding dues FIFO",
+          "parameters": {
+            "path": {
+              "driverId": { "type": "string", "required": true, "description": "Driver MongoDB ObjectId" }
+            }
+          },
+          "requestBody": {
+            "contentType": "application/json",
+            "required": ["razorpay_order_id", "razorpay_payment_id", "razorpay_signature"],
+            "optional": ["earningId"],
+            "schema": { "razorpay_order_id": "string", "razorpay_payment_id": "string", "razorpay_signature": "string", "earningId": "string" }
+          },
+          "response": {
+            "success": {
+              "status": 200,
+              "body": { "success": true, "data": { "settlementId": "string", "totalSettled": "number", "remainingOutstanding": "number", "paymentStatus": "string" } }
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drivers/:driverId/settlements/summary",
+          "controller": "settlement.summary",
+          "description": "Get complete driver settlement summary including lifetime totals, dues, and payoutable balance",
+          "parameters": {
+            "path": { "driverId": { "type": "string", "required": true, "description": "Driver MongoDB ObjectId" } }
+          },
+          "requestBody": null,
+          "response": {
+            "success": {
+              "status": 200,
+              "body": { "success": true, "data": { "currency": "INR", "outstandingCompanyDues": "number", "availableForPayout": "number", "reservedPayoutAmount": "number", "canPayDues": "boolean", "canRequestPayout": "boolean" } }
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drivers/:driverId/settlements/history",
+          "controller": "settlement.history",
+          "description": "Get paginated driver settlement transaction history with type/status/date filters",
+          "parameters": {
+            "path": { "driverId": { "type": "string", "required": true, "description": "Driver MongoDB ObjectId" } },
+            "query": {
+              "page": { "type": "number", "required": false },
+              "limit": { "type": "number", "required": false },
+              "settlementType": { "type": "string", "required": false },
+              "paymentStatus": { "type": "string", "required": false },
+              "startDate": { "type": "string (ISO date)", "required": false },
+              "endDate": { "type": "string (ISO date)", "required": false }
+            }
+          },
+          "requestBody": null,
+          "response": {
+            "success": { "status": 200, "body": { "success": true, "data": { "items": ["Array"], "pagination": "object" } } }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drivers/:driverId/settlements/:settlementId",
+          "controller": "settlement.detail",
+          "description": "Get single settlement transaction details with debit/credit allocations",
+          "parameters": {
+            "path": {
+              "driverId": { "type": "string", "required": true },
+              "settlementId": { "type": "string", "required": true }
+            }
+          },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": "Settlement object" } } }
+        },
+        {
+          "method": "GET",
+          "path": "/drivers/:driverId/settlements/:settlementId/receipt",
+          "controller": "settlement.receipt",
+          "description": "Get structured receipt data for a settled/refunded/reversed transaction",
+          "parameters": {
+            "path": {
+              "driverId": { "type": "string", "required": true },
+              "settlementId": { "type": "string", "required": true }
+            }
+          },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": { "receiptAvailable": "boolean", "receipt": "object" } } } }
+        },
+        {
+          "method": "POST",
+          "path": "/drivers/:driverId/payout/:payoutId/cancel",
+          "controller": "transitionPayout",
+          "description": "Cancel a PENDING driver payout request and release reserved earnings",
+          "parameters": {
+            "path": {
+              "driverId": { "type": "string", "required": true },
+              "payoutId": { "type": "string", "required": true }
+            }
+          },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": { "payout": "object" } } } }
         }
       ]
     },
@@ -2383,6 +2525,91 @@
               }
             }
           }
+        },
+        {
+          "method": "GET",
+          "path": "/admin/driver-settlements",
+          "controller": "settlement.history",
+          "description": "List driver settlement transactions with filters, pagination, and optional CSV export (?format=csv)",
+          "parameters": {
+            "query": {
+              "driverId": { "type": "string", "required": false },
+              "settlementType": { "type": "string", "required": false },
+              "paymentStatus": { "type": "string", "required": false },
+              "startDate": { "type": "string (ISO date)", "required": false },
+              "endDate": { "type": "string (ISO date)", "required": false },
+              "page": { "type": "number", "required": false },
+              "limit": { "type": "number", "required": false },
+              "format": { "type": "string (csv)", "required": false }
+            }
+          },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": { "items": ["Array"], "pagination": "object" } } } }
+        },
+        {
+          "method": "GET",
+          "path": "/admin/driver-settlements/summary",
+          "controller": "settlement.adminSummary",
+          "description": "Aggregated settlement report by type and status with INR totals",
+          "parameters": {
+            "query": {
+              "driverId": { "type": "string", "required": false },
+              "settlementType": { "type": "string", "required": false },
+              "paymentStatus": { "type": "string", "required": false },
+              "startDate": { "type": "string (ISO date)", "required": false },
+              "endDate": { "type": "string (ISO date)", "required": false }
+            }
+          },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": { "currency": "INR", "transactions": ["Array"], "totals": "object" } } } }
+        },
+        {
+          "method": "GET",
+          "path": "/admin/driver-settlements/outstanding",
+          "controller": "settlement.outstanding",
+          "description": "Driver-wise outstanding company dues with ride-wise fee breakdown and optional CSV export (?format=csv)",
+          "parameters": {
+            "query": {
+              "driverId": { "type": "string", "required": false },
+              "page": { "type": "number", "required": false },
+              "limit": { "type": "number", "required": false },
+              "format": { "type": "string (csv)", "required": false }
+            }
+          },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": { "items": ["Array"], "pagination": "object" } } } }
+        },
+        {
+          "method": "GET",
+          "path": "/admin/driver-settlements/:settlementId",
+          "controller": "settlement.detail",
+          "description": "Get full settlement transaction details by ID",
+          "parameters": { "path": { "settlementId": { "type": "string", "required": true } } },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": "Settlement object" } } }
+        },
+        {
+          "method": "GET",
+          "path": "/admin/drivers/:driverId/settlements/history",
+          "controller": "settlement.history",
+          "description": "Get paginated settlement history for a specific driver (admin view)",
+          "parameters": { "path": { "driverId": { "type": "string", "required": true } } },
+          "requestBody": null,
+          "response": { "success": { "status": 200, "body": { "success": true, "data": { "items": ["Array"], "pagination": "object" } } } }
+        },
+        {
+          "method": "POST",
+          "path": "/admin/driver-settlements/manual",
+          "controller": "settlement.manual",
+          "description": "Record authorized offline/manual cash dues collection (requires Idempotency-Key header)",
+          "parameters": { "header": { "Idempotency-Key": { "type": "string", "required": true } } },
+          "requestBody": {
+            "contentType": "application/json",
+            "required": ["driverId"],
+            "optional": ["amount", "earningId", "notes"],
+            "schema": { "driverId": "string", "amount": "number (INR, optional)", "earningId": "string (optional)", "notes": "string (optional)" }
+          },
+          "response": { "success": { "status": 200, "body": { "success": true, "data": "Settlement object" } } }
         }
       ]
     },

@@ -87,10 +87,10 @@ describe('User OTP Bypass Direct Login', () => {
     assert.equal(fetchCallCount, 0, 'No MSG91 OTP call must be made')
   })
 
-  test('POST /users/login directly logs in for 9403884093 without sending OTP', async () => {
+  test('POST /users/login directly logs in for 9403884095 without sending OTP', async () => {
     const mockUser = {
-      _id: 'mock_user_9403884093',
-      phoneNumber: '9403884093',
+      _id: 'mock_user_9403884095',
+      phoneNumber: '9403884095',
       isActive: true,
       privacyPolicyAccepted: true,
       save: async function () { return this }
@@ -98,7 +98,7 @@ describe('User OTP Bypass Direct Login', () => {
     User.findOne = async () => mockUser
 
     const req = {
-      body: { phoneNumber: '+919403884093' }
+      body: { phoneNumber: '+919403884095' }
     }
 
     const { status, data } = await invokeController(loginUserByMobile, req)
@@ -106,7 +106,7 @@ describe('User OTP Bypass Direct Login', () => {
     assert.equal(status, 200)
     assert.equal(data.success, true)
     assert.equal(data.directLogin, true)
-    assert.equal(data.phoneNumber, '9403884093')
+    assert.equal(data.phoneNumber, '9403884095')
     assert.ok(data.token, 'Should issue a JWT token')
     assert.equal(fetchCallCount, 0, 'No MSG91 OTP call must be made')
   })

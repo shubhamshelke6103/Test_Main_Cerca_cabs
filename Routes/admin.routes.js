@@ -68,6 +68,13 @@ router.get('/settings/system', getSystemSettings);
 
 // Protected admin routes
 router.use(authenticateAdmin);
+const settlement = require('../Controllers/Driver/settlement.controller');
+router.get('/driver-settlements', requireRole(['ADMIN']), settlement.history);
+router.get('/driver-settlements/summary', requireRole(['ADMIN']), settlement.adminSummary);
+router.get('/driver-settlements/outstanding', requireRole(['ADMIN']), settlement.outstanding);
+router.post('/driver-settlements/manual', requireRole(['ADMIN']), settlement.manual);
+router.get('/driver-settlements/:settlementId', requireRole(['ADMIN']), settlement.detail);
+router.get('/drivers/:driverId/settlements/history', requireRole(['ADMIN']), settlement.history);
 
 // Routes for admin management
 router.post('/', requireRole(['ADMIN']), createSubAdmin);
@@ -92,7 +99,7 @@ router.get('/drivers/earnings/stats', getEarningsStats);
 router.get('/drivers/earnings/analytics', getEarningsAnalytics);
 router.get('/drivers/cash-receivables', listCashReceivables);
 router.get('/drivers/:driverId/earnings', getDriverEarningsById);
-router.patch('/drivers/earnings/:earningId/cash-platform-collect', collectCashPlatformReceivable);
+router.patch('/drivers/earnings/:earningId/cash-platform-collect', requireRole(['ADMIN']), collectCashPlatformReceivable);
 router.patch('/drivers/earnings/:earningId/status', updateEarningStatus);
 router.patch('/drivers/earnings/bulk-status', bulkUpdateEarningStatus);
 

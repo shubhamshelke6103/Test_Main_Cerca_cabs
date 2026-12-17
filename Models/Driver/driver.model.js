@@ -207,6 +207,8 @@ const driverApprovalWorkflowSchema = new mongoose.Schema(
 )
 
 const driverSchema = new mongoose.Schema({
+  settlementRevision: { type: Number, default: 0 },
+  settlementReminderAt: Date,
   name: {
     type: String,
     required: true,

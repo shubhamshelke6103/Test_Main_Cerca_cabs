@@ -127,58 +127,12 @@ const getWalletTransactions = asyncHandler(async (req, res) => {
 
 const topUpWallet = asyncHandler(async (req, res) => {
   const { userId } = req.params;
-  const { amount, paymentMethod, paymentGatewayTransactionId, description } = req.body;
-
-  if (!amount || amount <= 0) {
-    throw new AppError('Invalid amount. Amount must be greater than 0', 400, {
-      code: 'INVALID_TOPUP_AMOUNT',
-    });
-  }
-  if (amount < 10) {
-    throw new AppError('Minimum top-up amount is Rs10', 400, {
-      code: 'MIN_TOPUP_NOT_MET',
-    });
-  }
-  if (amount > 50000) {
-    throw new AppError('Maximum top-up amount is Rs50,000', 400, {
-      code: 'MAX_TOPUP_EXCEEDED',
-    });
-  }
-
-  const user = await getUserOrThrow(userId);
-  const balanceBefore = user.walletBalance || 0;
-  const balanceAfter = balanceBefore + amount;
-
-  const transaction = await WalletTransaction.create({
-    user: userId,
-    transactionType: 'TOP_UP',
-    amount,
-    balanceBefore,
-    balanceAfter,
-    paymentMethod: paymentMethod || 'RAZORPAY',
-    paymentGatewayTransactionId,
-    status: 'COMPLETED',
-    description: description || `Wallet top-up of Rs${amount}`,
-    metadata: {
-      topUpMethod: paymentMethod,
-      gatewayTransactionId: paymentGatewayTransactionId,
-    },
-  });
-
-  user.walletBalance = balanceAfter;
-  await user.save();
-
-  logger.info(`Wallet top-up successful - User: ${userId}, Amount: Rs${amount}, New Balance: Rs${balanceAfter}`);
-
-  res.status(200).json({
-    success: true,
-    message: 'Wallet topped up successfully',
-    data: {
-      transaction,
-      newBalance: balanceAfter,
-      previousBalance: balanceBefore,
-    },
-  });
+  const { amount, paymentGatewayTransactionId, description } = req.body;
+  if (!Number.isFinite(Number(amount)) || Number(amount) < 10 || Number(amount) > 50000) throw new AppError('Top-up must be between Rs10 and Rs50000', 400, { code: 'INVALID_TOPUP_AMOUNT' });
+  const service = require('../../utils/customerPaymentPurpose');
+  const payment = await service.verifyCustomerPayment(paymentGatewayTransactionId, amount);
+  const data = await service.creditCapturedWalletTopup(userId, payment, description);
+  res.json({ success: true, message: 'Wallet topped up successfully', data });
 });
 
 const deductFromWallet = asyncHandler(async (req, res) => {
@@ -496,140 +450,35 @@ const getWalletStatistics = asyncHandler(async (req, res) => {
 const processHybridPayment = asyncHandler(async (req, res) => {
   const { userId } = req.params;
   const { rideId, totalAmount, walletAmount, razorpayPaymentId } = req.body;
-
-  if (!rideId) {
-    throw new AppError('Ride ID is required', 400, {
-      code: 'RIDE_ID_REQUIRED',
-    });
-  }
-  if (!totalAmount || totalAmount <= 0) {
-    throw new AppError('Invalid total amount', 400, {
-      code: 'INVALID_TOTAL_AMOUNT',
-    });
-  }
-  if (walletAmount === undefined || walletAmount < 0) {
-    throw new AppError('Invalid wallet amount', 400, {
-      code: 'INVALID_WALLET_AMOUNT',
-    });
-  }
-  if (!razorpayPaymentId) {
-    throw new AppError('Razorpay payment ID is required', 400, {
-      code: 'RAZORPAY_PAYMENT_ID_REQUIRED',
-    });
-  }
-
-  const razorpayAmount = totalAmount - walletAmount;
-  if (razorpayAmount < 0) {
-    throw new AppError('Wallet amount cannot exceed total amount', 400, {
-      code: 'WALLET_AMOUNT_EXCEEDS_TOTAL',
-    });
-  }
-
-  const user = await getUserOrThrow(userId);
-  const balanceBefore = user.walletBalance || 0;
-
-  if (walletAmount > 0 && balanceBefore < walletAmount) {
-    throw new AppError('Insufficient wallet balance', 400, {
-      code: 'INSUFFICIENT_WALLET_BALANCE',
-      details: {
-        required: walletAmount,
-        available: balanceBefore,
-        shortfall: walletAmount - balanceBefore,
-      },
-    });
-  }
-
+  const { paise, paymentPaise } = require('../../utils/driverSettlementMath');
+  const total = paymentPaise(totalAmount), wallet = paise(walletAmount);
+  if (wallet >= total || !rideId || !razorpayPaymentId) throw new AppError('Invalid hybrid payment', 400);
+  const gatewayAmount = total - wallet;
+  const payment = await require('../../utils/customerPaymentPurpose').verifyCustomerPayment(razorpayPaymentId, gatewayAmount / 100);
+  if (payment.notes?.userId && payment.notes.userId !== String(userId)) throw new AppError('Payment owner mismatch', 403);
+  const mongoose = require('mongoose');
   const Ride = require('../../Models/Driver/ride.model');
-  const ride = await Ride.findById(rideId);
-  if (!ride) {
-    throw new AppError('Ride not found', 404, {
-      code: 'RIDE_NOT_FOUND',
-    });
-  }
-
-  let walletTransaction = null;
-  let balanceAfter = balanceBefore;
-
-  try {
-    if (walletAmount > 0) {
-      balanceAfter = balanceBefore - walletAmount;
-      walletTransaction = await WalletTransaction.create({
-        user: userId,
-        transactionType: 'RIDE_PAYMENT',
-        amount: walletAmount,
-        balanceBefore,
-        balanceAfter,
-        relatedRide: rideId,
-        paymentMethod: 'WALLET',
-        status: 'COMPLETED',
-        description: `Ride payment (hybrid) - Wallet: Rs${walletAmount}, Razorpay: Rs${razorpayAmount}`,
-        metadata: {
-          hybridPayment: true,
-          razorpayPaymentId,
-          totalAmount,
-        },
-      });
-
-      user.walletBalance = balanceAfter;
-      await user.save();
+  await require('../../utils/driverAutoSettlement.service').assertTransactionSupport();
+  const data = await mongoose.connection.transaction(async session => {
+    const ride = await Ride.findById(rideId).session(session);
+    if (!ride || String(ride.rider) !== String(userId)) throw new AppError('Ride access denied', 403);
+    if (paise(ride.fare) !== total) throw new AppError('Total does not match ride fare', 400);
+    if (ride.paymentStatus === 'completed' && ride.razorpayPaymentId === razorpayPaymentId) {
+      const user = await User.findById(userId).session(session);
+      return { newBalance: user.walletBalance, razorpayAmount: gatewayAmount / 100, walletAmount: wallet / 100, totalAmount: total / 100, idempotent: true };
     }
-
-    ride.walletAmountUsed = walletAmount;
-    ride.razorpayAmountPaid = razorpayAmount;
-    ride.razorpayPaymentId = razorpayPaymentId;
-    ride.paymentStatus = 'completed';
-    ride.transactionId = razorpayPaymentId;
-    await ride.save();
-  } catch (error) {
-    logger.error('Error processing hybrid payment:', error);
-
-    if (walletAmount > 0) {
-      try {
-        const refreshUser = await User.findById(userId);
-        if (refreshUser) {
-          const refundedBalanceBefore = refreshUser.walletBalance || 0;
-          refreshUser.walletBalance = refundedBalanceBefore + walletAmount;
-          await refreshUser.save();
-
-          await WalletTransaction.create({
-            user: userId,
-            transactionType: 'REFUND',
-            amount: walletAmount,
-            balanceBefore: refundedBalanceBefore,
-            balanceAfter: refreshUser.walletBalance,
-            relatedRide: rideId,
-            paymentMethod: 'WALLET',
-            status: 'COMPLETED',
-            description: 'Refund due to hybrid payment processing error',
-            metadata: {
-              originalError: error.message,
-            },
-          });
-
-          logger.info(`Wallet refunded due to hybrid payment error - User: ${userId}, Amount: Rs${walletAmount}`);
-        }
-      } catch (refundError) {
-        logger.error('Error refunding wallet after hybrid payment failure:', refundError);
-      }
-    }
-
-    throw error;
-  }
-
-  logger.info(`Hybrid payment processed - User: ${userId}, Ride: ${rideId}, Wallet: Rs${walletAmount}, Razorpay: Rs${razorpayAmount}`);
-
-  res.status(200).json({
-    success: true,
-    message: 'Hybrid payment processed successfully',
-    data: {
-      walletTransaction,
-      newBalance: balanceAfter,
-      previousBalance: balanceBefore,
-      razorpayAmount,
-      walletAmount,
-      totalAmount,
-    },
+    if (ride.paymentStatus === 'completed') throw new AppError('Ride is already paid', 409);
+    if (await Ride.exists({ _id: { $ne: ride._id }, razorpayPaymentId }).session(session)) throw new AppError('Payment already used', 409);
+    const user = await User.findOneAndUpdate({ _id: userId, walletBalance: { $gte: wallet / 100 } }, { $inc: { walletBalance: -wallet / 100 } }, { new: true, session });
+    if (!user) throw new AppError('Insufficient wallet balance', 400, { code: 'INSUFFICIENT_WALLET_BALANCE' });
+    let walletTransaction = null;
+    if (wallet) [walletTransaction] = await WalletTransaction.create([{ user: userId, transactionType: 'RIDE_PAYMENT', amount: wallet / 100, balanceBefore: user.walletBalance + wallet / 100, balanceAfter: user.walletBalance, relatedRide: rideId, paymentMethod: 'WALLET', status: 'COMPLETED', description: 'Hybrid ride payment', metadata: { hybridPayment: true, razorpayPaymentId, totalAmount: total / 100 } }], { session });
+    Object.assign(ride, { walletAmountUsed: wallet / 100, razorpayAmountPaid: gatewayAmount / 100, razorpayPaymentId, paymentStatus: 'completed', transactionId: razorpayPaymentId });
+    await ride.save({ session });
+    return { walletTransaction, newBalance: user.walletBalance, previousBalance: user.walletBalance + wallet / 100, razorpayAmount: gatewayAmount / 100, walletAmount: wallet / 100, totalAmount: total / 100 };
   });
+  await require('../../utils/adminEarningsSettlement').syncAdminEarningsAfterRidePaid(rideId);
+  res.json({ success: true, message: 'Hybrid payment processed successfully', data });
 });
 
 module.exports = {

@@ -49,19 +49,20 @@ initScheduledRideWorker()
 initRideAutoCancelWorker()
 initDriverOnlineTimeoutWorker()
 require('./src/workers/paymentDispute.worker')()
+require('./src/workers/driverSettlement.worker').startWorker()
 
 /* =======================
    MIDDLEWARES
 ======================= */
 app.use(compression()) // Compress responses to reduce bandwidth
-app.use(express.json())
+app.use(express.json({ verify: (req, res, buffer) => { if (req.originalUrl.split('?')[0] === '/api/v1/payment/webhook') req.rawBody = Buffer.from(buffer) } }))
 app.use(express.urlencoded({ extended: true }))
 
 app.use(
   cors({
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
   })
 )
 
@@ -103,6 +104,7 @@ app.use('/users', require('./Routes/User/support.routes'))
 app.use('/drivers', require('./Routes/Driver/driver.routes'))
 app.use('/drivers', require('./Routes/Driver/earnings.routes'))
 app.use('/drivers', require('./Routes/Driver/payout.routes'))
+app.use('/drivers', require('./Routes/Driver/settlement.routes'))
 app.use('/drivers/messages', require('./Routes/Driver/message.routes'))
 app.use('/messages', require('./Routes/Driver/message.routes'))
 app.use('/drivers', require('./Routes/Driver/rating.routes'))

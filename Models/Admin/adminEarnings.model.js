@@ -1,6 +1,21 @@
 const mongoose = require('mongoose');
 
 const adminEarningsSchema = new mongoose.Schema({
+    settlement: {
+        version: Number,
+        recognized: Boolean,
+        creditedPaise: { type: Number, default: 0 },
+        availablePaise: { type: Number, default: 0 },
+        adjustedPaise: { type: Number, default: 0 },
+        reservedPaise: { type: Number, default: 0 },
+        paidPaise: { type: Number, default: 0 },
+        originalDuesPaise: { type: Number, default: 0 },
+        duesPaise: { type: Number, default: 0 },
+        recoveryReviewPaise: { type: Number, default: 0 },
+        reviewReason: String,
+        sourceFingerprint: String,
+    },
+    settlementDirty: { type: Boolean, default: true, index: true },
     rideId: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Ride',

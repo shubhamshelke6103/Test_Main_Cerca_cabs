@@ -27,6 +27,7 @@ const reconcileDisputedRide = async (dispute) => {
 
   try {
     const payment = await instance.payments.fetch(paymentId)
+    await require('../customerPaymentPurpose').assertCustomerPayment(payment)
     if (payment.status === 'captured') {
       ride.paymentStatus = 'completed'
       await ride.save()

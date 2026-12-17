@@ -37,6 +37,15 @@ function computeDriverNetSettlementFromEarnings (earnings, paidEarningIds) {
 
   for (const e of earnings) {
     const id = e._id != null ? e._id.toString() : null
+    if (e.settlement?.version === 1) {
+      const available = (e.settlement.availablePaise || 0) / 100
+      const due = (e.settlement.duesPaise || 0) / 100
+      onlineCredit += available
+      cashOwed += due
+      net += available - due
+      if (available > 0) unpaidOnlineEarningsCount++
+      continue
+    }
     if (!id || paid.has(id)) continue
     if (e.paymentStatus !== 'completed') continue
 
@@ -86,6 +95,7 @@ function listUnpaidOnlineEarningsSortedForPayout (earnings, paidEarningIds) {
 
   return earnings
     .filter((e) => {
+      if (e.settlement?.version === 1) return e.settlement.availablePaise > 0
       const id = e._id != null ? e._id.toString() : null
       if (!id || paid.has(id)) return false
       if (e.paymentStatus !== 'completed') return false
@@ -132,11 +142,9 @@ async function loadEarningsForDriverLedger (driverId) {
     .lean()
 }
 
-async function fetchDriverNetSettlement (driverId, payoutStatuses) {
-  const paid = await buildPaidEarningIdsSet(driverId, payoutStatuses)
-  const earnings = await loadEarningsForDriverLedger(driverId)
-  const computed = computeDriverNetSettlementFromEarnings(earnings, paid)
-  return { ...computed, paidEarningIds: paid, earnings }
+async function fetchDriverNetSettlement (driverId) {
+  const { rows, ...summary } = await require('./driverAutoSettlement.service').processAutomaticAdjustment(driverId)
+  return { ...summary, payoutableAmount: summary.availableForPayout, cashOwedToPlatformTotal: summary.outstandingCompanyDues, onlineCreditInNet: summary.availableOnlineEarnings, unpaidOnlineEarningsCount: rows.filter(e => e.settlement.availablePaise > 0).length, tipsIncludedInNet: 0, earnings: rows, paidEarningIds: new Set() }
 }
 
 module.exports = {

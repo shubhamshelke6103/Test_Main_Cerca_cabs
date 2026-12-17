@@ -329,7 +329,7 @@ router.get('/:id/stats', getDriverStats);
 router.get('/nearby', getNearbyDrivers);
 
 // Route to mark cash as collected for a ride
-router.patch('/:driverId/rides/:rideId/mark-cash-collected', markCashCollected);
+router.patch('/:driverId/rides/:rideId/mark-cash-collected', require('../../middleware/driverFinancialAuth').financialDriverAuth, markCashCollected);
 
 const disputeEvidenceStorage = multer.diskStorage({
     destination: (req, file, cb) => cb(null, 'uploads/'),

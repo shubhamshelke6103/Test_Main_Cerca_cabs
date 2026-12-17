@@ -3115,33 +3115,7 @@ const markCashCollected = async (req, res) => {
         ride.paymentCollection.activeDisputeId = null;
         await ride.save();
         
-        // Update AdminEarnings: rider cash settled; platform fee owed by driver until collected
-        const AdminEarnings = require('../../Models/Admin/adminEarnings.model');
-        const earning = await AdminEarnings.findOne({ rideId: rideId });
-        if (earning) {
-            // Older upserts could persist a fee above the fare without validation.
-            // Repair those rows so retrying cash collection can save successfully.
-            if (earning.driverEarning < 0 || earning.platformFee > earning.grossFare) {
-                const split = computeRideEarningsSplit(earning.grossFare);
-                earning.platformFee = split.platformFee;
-                earning.driverEarning = split.driverEarning;
-            }
-            earning.paymentStatus = 'completed';
-            earning.riderFundsStatus = 'captured';
-            earning.paymentMethodSnapshot = 'CASH';
-            if (earning.cashPlatformReceivable?.status !== 'settled') {
-                earning.cashPlatformReceivable = {
-                    amount: Math.round((earning.platformFee || 0) * 100) / 100,
-                    status: 'outstanding',
-                    collectedAt: null,
-                    collectedBy: null,
-                    notes: null,
-                };
-            }
-            earning.driverPayoutEligible = false;
-            await earning.save();
-        }
-        
+        await require('../../utils/adminEarningsSettlement').syncAdminEarningsAfterRidePaid(rideId);
         logger.info(`Cash marked as collected for ride ${rideId} by driver ${driverId}`);
         
         res.status(200).json({

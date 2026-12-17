@@ -590,7 +590,6 @@ rideSchema.index({
 })
 rideSchema.index({ pickupLocation: '2dsphere' })
 rideSchema.index({ dropoffLocation: '2dsphere' })
-rideSchema.index({ shareToken: 1 })
 rideSchema.index({ 'passenger.phone': 1 })
 rideSchema.index({ driver: 1, actualEndTime: -1, status: 1 })
 

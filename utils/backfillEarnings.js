@@ -259,7 +259,7 @@ async function backfillEarnings(options = {}) {
         const {
           platformFee: roundedPlatformFee,
           driverEarning: roundedDriverEarning
-        } = computeRideEarningsSplit(grossFare);
+        } = computeRideEarningsSplit(grossFare, settings.pricingConfigurations);
 
         if (dryRun) {
           // Dry run: just log what would be created/updated

@@ -944,9 +944,145 @@
         }
       },
       "functionality": "Sent to clients when emergency-related errors occur."
+    },
+    "driverSettlementConnect": {
+      "event": "driverSettlementConnect",
+      "type": "client_to_server",
+      "description": "Authenticate driver socket with JWT and join the driver's financial notification room",
+      "emittedBy": "Driver App",
+      "receivedBy": "Server",
+      "data": {
+        "required": ["token"],
+        "schema": { "token": "string (Driver JWT)" }
+      },
+      "responseEvents": [
+        { "event": "driverSettlementConnected", "emittedTo": "Connected driver", "data": { "driverId": "string" } },
+        { "event": "driverSettlementAuthFailed", "emittedTo": "Connected driver", "data": { "code": "INVALID_OR_EXPIRED_TOKEN" } }
+      ],
+      "functionality": "Verifies JWT, joins financial:driver:{driverId} room for post-commit settlement events."
+    },
+    "adminSettlementConnect": {
+      "event": "adminSettlementConnect",
+      "type": "client_to_server",
+      "description": "Authenticate main ADMIN socket with JWT and join the admin financial notification room",
+      "emittedBy": "Admin Panel",
+      "receivedBy": "Server",
+      "data": {
+        "required": ["token"],
+        "schema": { "token": "string (Admin JWT with role=ADMIN)" }
+      },
+      "responseEvents": [
+        { "event": "adminSettlementConnected", "emittedTo": "Connected admin", "data": { "success": true } },
+        { "event": "driverSettlementAuthFailed", "emittedTo": "Connected admin", "data": { "code": "ADMIN_ACCESS_DENIED" } }
+      ],
+      "functionality": "Verifies Admin JWT and role === 'ADMIN', joins financial:admin room."
+    },
+    "driverAutoSettlementCompleted": {
+      "event": "driverAutoSettlementCompleted",
+      "type": "server_to_client",
+      "description": "Emitted after an automatic dues-vs-earnings adjustment commits",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App & Admin Panel",
+      "data": {
+        "schema": {
+          "driverId": "string",
+          "settlementId": "string",
+          "settlementType": "AUTO_ADJUSTMENT",
+          "adjustedAmount": "number (INR)",
+          "remainingDues": "number (INR)",
+          "availableForPayout": "number (INR)",
+          "currency": "INR",
+          "paymentStatus": "SUCCESS",
+          "timestamp": "date"
+        }
+      },
+      "functionality": "Notifies driver and admin channels of completed automatic adjustment."
+    },
+    "driverSettlementPaymentSuccess": {
+      "event": "driverSettlementPaymentSuccess",
+      "type": "server_to_client",
+      "description": "Emitted after a Razorpay or manual settlement succeeds, or on refund/reversal status change",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App & Admin Panel",
+      "data": {
+        "schema": {
+          "driverId": "string",
+          "settlementId": "string",
+          "settlementType": "RAZORPAY_PAYMENT | MANUAL_COLLECTION | REFUND | REVERSAL",
+          "adjustedAmount": "number (INR)",
+          "remainingDues": "number (INR)",
+          "availableForPayout": "number (INR)",
+          "currency": "INR",
+          "paymentStatus": "SUCCESS | REFUNDED | REVERSED",
+          "timestamp": "date"
+        }
+      },
+      "functionality": "Notifies driver and admin channels of settlement payment/reconciliation completion."
+    },
+    "driverSettlementPaymentFailed": {
+      "event": "driverSettlementPaymentFailed",
+      "type": "server_to_client",
+      "description": "Emitted when a Razorpay dues payment fails",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App & Admin Panel",
+      "data": { "schema": { "driverId": "string", "settlementId": "string", "paymentStatus": "FAILED", "currency": "INR" } },
+      "functionality": "Notifies driver and admin channels of failed dues payment."
+    },
+    "companyDuesUpdated": {
+      "event": "companyDuesUpdated",
+      "type": "server_to_client",
+      "description": "Emitted to driver room whenever outstanding company dues change after commit",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App",
+      "data": { "schema": { "driverId": "string", "settlementId": "string", "remainingDues": "number (INR)", "currency": "INR" } },
+      "functionality": "Keeps driver app company dues widget synchronized."
+    },
+    "driverPayoutBalanceUpdated": {
+      "event": "driverPayoutBalanceUpdated",
+      "type": "server_to_client",
+      "description": "Emitted to driver room whenever payoutable balance changes after settlement commit",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App",
+      "data": { "schema": { "driverId": "string", "settlementId": "string", "availableForPayout": "number (INR)", "currency": "INR" } },
+      "functionality": "Keeps driver app payoutable balance widget synchronized."
+    },
+    "cashDuesSettled": {
+      "event": "cashDuesSettled",
+      "type": "server_to_client",
+      "description": "Emitted to driver room when Razorpay or manual dues settlement succeeds",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App",
+      "data": { "schema": { "driverId": "string", "settlementId": "string", "totalSettled": "number (INR)", "remainingOutstanding": "number (INR)", "currency": "INR" } },
+      "functionality": "Backward-compatible driver dues settled notification."
+    },
+    "driverCashDuesSettled": {
+      "event": "driverCashDuesSettled",
+      "type": "server_to_client",
+      "description": "Emitted to admin financial room when Razorpay or manual dues settlement succeeds",
+      "emittedBy": "Server",
+      "receivedBy": "Admin Panel",
+      "data": { "schema": { "driverId": "string", "settlementId": "string", "adjustedAmount": "number (INR)", "remainingDues": "number (INR)", "currency": "INR" } },
+      "functionality": "Real-time admin dashboard update for driver dues settlements."
+    },
+    "driverSettlementReminder": {
+      "event": "driverSettlementReminder",
+      "type": "server_to_client",
+      "description": "Emitted when outstanding dues exceed reminderThreshold past gracePeriodDays",
+      "emittedBy": "Server",
+      "receivedBy": "Driver App",
+      "data": { "schema": { "driverId": "string", "remainingDues": "number (INR)", "currency": "INR" } },
+      "functionality": "Periodic overdue company dues reminder via Socket.IO and FCM push."
     }
   },
   "rooms": {
+    "financial:driver:{driverId}": {
+      "description": "Authenticated driver financial notifications room",
+      "joinedBy": "driverSettlementConnect event"
+    },
+    "financial:admin": {
+      "description": "Authenticated ADMIN financial notifications room",
+      "joinedBy": "adminSettlementConnect event"
+    },
     "rider": {
       "description": "All riders join this room",
       "joinedBy": "riderConnect event"

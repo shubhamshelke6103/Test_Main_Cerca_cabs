@@ -257,7 +257,11 @@ const updateEarningStatus = async (req, res) => {
     // Update status
     const oldStatus = earning.paymentStatus;
     earning.paymentStatus = paymentStatus;
+    earning.settlementDirty = true;
     await earning.save();
+    await require('../../utils/driverAutoSettlement.service').processAutomaticAdjustment(earning.driverId).catch(err => {
+      logger.warn(`updateEarningStatus reconcile failed for driver ${earning.driverId}: ${err.message}`);
+    });
 
     // Log notes if provided (for audit trail)
     if (notes) {
@@ -315,14 +319,22 @@ const bulkUpdateEarningStatus = async (req, res) => {
     }
 
     // Update all earnings
+    const affectedDriverIds = await AdminEarnings.distinct('driverId', { _id: { $in: earningIds } });
     const updateResult = await AdminEarnings.updateMany(
       { _id: { $in: earningIds } },
       {
         $set: {
           paymentStatus: paymentStatus,
+          settlementDirty: true,
         },
       }
     );
+    const autoSettlement = require('../../utils/driverAutoSettlement.service');
+    for (const dId of affectedDriverIds) {
+      await autoSettlement.processAutomaticAdjustment(dId).catch(err => {
+        logger.warn(`bulkUpdateEarningStatus reconcile failed for driver ${dId}: ${err.message}`);
+      });
+    }
 
     // Log notes if provided (for audit trail)
     if (notes) {
@@ -620,47 +632,13 @@ const listCashReceivables = async (req, res) => {
 /**
  * @route PATCH /api/admin/drivers/earnings/:earningId/cash-platform-collect
  */
-const collectCashPlatformReceivable = async (req, res) => {
+const collectCashPlatformReceivable = async (req, res, next) => {
   try {
-    const { earningId } = req.params;
-    const { notes } = req.body || {};
-
-    const earning = await AdminEarnings.findById(earningId);
-    if (!earning) {
-      return res.status(404).json({
-        success: false,
-        message: 'Earning record not found',
-      });
-    }
-
-    if (earning.cashPlatformReceivable?.status !== 'outstanding') {
-      return res.status(400).json({
-        success: false,
-        message: 'No outstanding cash platform receivable for this earning',
-      });
-    }
-
-    earning.cashPlatformReceivable.status = 'settled';
-    earning.cashPlatformReceivable.collectedAt = new Date();
-    earning.cashPlatformReceivable.collectedBy = req.adminId || null;
-    if (notes) earning.cashPlatformReceivable.notes = notes;
-    // Cash ride driver share is not paid via bank; collection only clears platform debt.
-    earning.driverPayoutEligible = false;
-    await earning.save();
-
-    res.status(200).json({
-      success: true,
-      message: 'Cash platform fee marked as collected',
-      data: { earning },
-    });
-  } catch (error) {
-    logger.error('Error collecting cash platform receivable:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Error recording collection',
-      error: error.message,
-    });
-  }
+    const earning = await AdminEarnings.findById(req.params.earningId);
+    if (!earning) return res.status(404).json({ success: false, message: 'Earning record not found' });
+    const settlement = await require('../../utils/driverAutoSettlement.service').collectManual({ driverId: earning.driverId, earningId: earning._id, amount: req.body?.amount, notes: req.body?.notes, processedBy: req.adminId, idempotencyKey: req.headers['idempotency-key'] || 'legacy-collect:' + earning._id });
+    res.json({ success: true, message: 'Cash platform fee collected', data: { settlement, earning: await AdminEarnings.findById(earning._id) } });
+  } catch (error) { next(error); }
 };
 
 module.exports = {

@@ -14,7 +14,7 @@ function deriveAdminEarningsSettlementFields (ride, platformFee) {
   let cashPlatformReceivable
 
   if (isCash) {
-    paymentStatus = riderPaid ? 'completed' : 'pending'
+    paymentStatus = ride?.paymentStatus === 'refunded' ? 'refunded' : riderPaid ? 'completed' : 'pending'
     riderFundsStatus = riderPaid ? 'captured' : 'none'
     if (riderPaid && platformFee > 0) {
       cashPlatformReceivable = {
@@ -27,7 +27,7 @@ function deriveAdminEarningsSettlementFields (ride, platformFee) {
       driverPayoutEligible = false
     }
   } else {
-    paymentStatus = riderPaid ? 'completed' : 'pending'
+    paymentStatus = ride?.paymentStatus === 'refunded' ? 'refunded' : riderPaid ? 'completed' : 'pending'
     if (riderPaid) {
       riderFundsStatus = 'captured'
       driverPayoutEligible = true
@@ -52,59 +52,32 @@ function deriveAdminEarningsSettlementFields (ride, platformFee) {
  * After ride.paymentStatus becomes completed (wallet / Razorpay / webhook), sync existing AdminEarnings row.
  */
 async function syncAdminEarningsAfterRidePaid (rideId) {
-  const AdminEarnings = require('../Models/Admin/adminEarnings.model')
+  const Earning = require('../Models/Admin/adminEarnings.model')
   const Ride = require('../Models/Driver/ride.model')
-
-  const ride = await Ride.findById(rideId)
-    .select('paymentMethod paymentStatus')
-    .lean()
-  if (!ride) return null
-
-  const earning = await AdminEarnings.findOne({ rideId })
-  if (!earning) return null
-
-  const fields = deriveAdminEarningsSettlementFields(ride, earning.platformFee || 0)
-  const isCash = String(ride.paymentMethod || '').toUpperCase() === 'CASH'
-
-  if (isCash) {
-    const methodUpper = String(ride.paymentMethod || '').toUpperCase()
-    const update = {
-      paymentStatus: fields.paymentStatus,
-      riderFundsStatus: fields.riderFundsStatus
+  const service = require('./driverAutoSettlement.service')
+  const original = await Earning.findOne({ rideId }).lean()
+  if (!original) return null
+  return service.withDriverTransaction(original.driverId, async context => {
+    const ride = await Ride.findById(rideId).session(context.session).lean()
+    const earning = await Earning.findById(original._id).session(context.session)
+    if (!ride || !earning) return null
+    if (earning.settlementType && earning.settlementType !== 'completed') {
+      await service.prepare(original.driverId, context)
+      return earning._id
     }
-    if (methodUpper) {
-      update.paymentMethodSnapshot = methodUpper
+    const repair = {}
+    if (earning.driverEarning < 0 || earning.platformFee > earning.grossFare) {
+      repair.platformFee = Math.min(Math.max(0, earning.platformFee), Math.max(0, earning.grossFare))
+      repair.driverEarning = Math.round((earning.grossFare - repair.platformFee) * 100) / 100
     }
-    // Cash ride driver share stays with driver offline; never bank-payout-eligible.
-    if (earning.cashPlatformReceivable?.status === 'settled') {
-      update.driverPayoutEligible = false
-    } else if (fields.cashPlatformReceivable) {
-      update.cashPlatformReceivable = fields.cashPlatformReceivable
-      update.driverPayoutEligible = false
-    } else {
-      update.driverPayoutEligible = fields.driverPayoutEligible
-    }
-    await AdminEarnings.updateOne({ _id: earning._id }, { $set: update })
-  } else {
-    const methodUpper = String(ride.paymentMethod || '').toUpperCase()
-    const setNonCash = {
-      paymentStatus: fields.paymentStatus,
-      riderFundsStatus: fields.riderFundsStatus,
-      driverPayoutEligible: fields.driverPayoutEligible
-    }
-    if (methodUpper) {
-      setNonCash.paymentMethodSnapshot = methodUpper
-    }
-    await AdminEarnings.updateOne(
-      { _id: earning._id },
-      {
-        $set: setNonCash,
-        $unset: { cashPlatformReceivable: '' }
-      }
-    )
-  }
-
-  return earning._id
+    const fields = deriveAdminEarningsSettlementFields(ride, repair.platformFee ?? earning.platformFee)
+    const update = { paymentStatus: fields.paymentStatus, riderFundsStatus: fields.riderFundsStatus, driverPayoutEligible: fields.driverPayoutEligible, paymentMethodSnapshot: String(ride.paymentMethod || '').toUpperCase() }
+    if (fields.cashPlatformReceivable && !earning.settlement?.recognized && earning.riderFundsStatus !== 'captured' &&
+        !['settled', 'waived', 'netted_in_payout'].includes(earning.cashPlatformReceivable?.status)) update.cashPlatformReceivable = fields.cashPlatformReceivable
+    await Earning.updateOne({ _id: earning._id }, { $set: { ...update, ...repair } }, { session: context.session })
+    await service.prepare(original.driverId, context)
+    return earning._id
+  })
 }
 
 module.exports = {

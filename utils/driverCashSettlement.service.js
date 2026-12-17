@@ -1,375 +1,177 @@
-const crypto = require('crypto');
+﻿const crypto = require('crypto');
 const Razorpay = require('razorpay');
-const AdminEarnings = require('../Models/Admin/adminEarnings.model');
-const Driver = require('../Models/Driver/driver.model');
-const logger = require('./logger');
-const AppError = require('./errors/AppError');
-
-function getRazorpayConfig() {
-  const key = process.env.RAZORPAY_ID || 'rzp_live_S6q5OGF0WYChTn';
-  const secret = process.env.RAZORPAY_SECRET || 'EZv5VecWiWi0FLyffYLDTM3H';
-  return { key, secret };
-}
-
+const Settlement = require('../Models/Driver/driverSettlement.model');
+const svc = require('./driverAutoSettlement.service');
+const { paise, paymentPaise, calculateDriverSettlementBalance } = require('./driverSettlementMath');
+function getRazorpayConfig() { return { key: process.env.RAZORPAY_ID, secret: process.env.RAZORPAY_SECRET }; }
 function getRazorpayInstance() {
   const { key, secret } = getRazorpayConfig();
-  if (!key || !secret) {
-    return null;
-  }
-  return new Razorpay({ key_id: key, key_secret: secret });
+  return key && secret ? new Razorpay({ key_id: key, key_secret: secret }) : null;
 }
-
-/**
- * Create a Razorpay Order for a driver to pay outstanding cash platform fees.
- * @param {Object} params
- * @param {string} params.driverId
- * @param {number} [params.amount] - Optional specific amount to settle (default: total outstanding)
- * @param {string} [params.earningId] - Optional specific AdminEarnings _id to settle
- */
-async function createDriverDuesOrder({ driverId, amount, earningId }) {
-  const driver = await Driver.findById(driverId);
-  if (!driver) {
-    throw new AppError('Driver not found', 404, { code: 'DRIVER_NOT_FOUND' });
-  }
-
-  const { key } = getRazorpayConfig();
-  const razorpayInstance = getRazorpayInstance();
-  if (!razorpayInstance) {
-    throw new AppError('Payment gateway unavailable', 503, { code: 'GATEWAY_UNAVAILABLE' });
-  }
-
-  let targetAmount = 0;
-  let targetEarningIds = [];
-
-  if (earningId) {
-    const earning = await AdminEarnings.findOne({
-      _id: earningId,
-      driverId,
-      'cashPlatformReceivable.status': 'outstanding',
-    });
-
-    if (!earning) {
-      throw new AppError('No outstanding cash platform fee found for the specified earning ID', 404, {
-        code: 'EARNING_NOT_FOUND',
-      });
+function gateway() {
+  const instance = getRazorpayInstance();
+  if (!instance) svc.fail('Payment gateway unavailable', 'GATEWAY_UNAVAILABLE', 503);
+  return instance;
+}
+function verifySignature(body, signature, secret) {
+  if (!secret || typeof signature !== 'string' || !/^[a-f0-9]{64}$/i.test(signature)) return false;
+  return crypto.timingSafeEqual(crypto.createHmac('sha256', secret).update(body).digest(), Buffer.from(signature, 'hex'));
+}
+function checkout(r) {
+  return { settlementId: r._id, orderId: r.razorpayOrderId, amount: r.amountPaise / 100, amountInPaise: r.amountPaise, currency: 'INR', key: getRazorpayConfig().key, receipt: String(r._id), earningId: r.targetEarningId || null, targetEarningIds: r.targetEarningId ? [String(r.targetEarningId)] : [] };
+}
+async function createDriverDuesOrder({ driverId, amount, earningId, idempotencyKey }) {
+  const instance = gateway();
+  // Commit automatic adjustment even when no manual payment is subsequently needed.
+  await svc.processAutomaticAdjustment(driverId);
+  if (idempotencyKey && (typeof idempotencyKey !== 'string' || idempotencyKey.length > 120)) svc.fail('Invalid idempotency key', 'INVALID_IDEMPOTENCY_KEY', 400);
+  const requested = amount == null ? null : paymentPaise(amount);
+  const key = idempotencyKey ? 'order:' + driverId + ':' + idempotencyKey : null;
+  const result = await svc.withDriverTransaction(driverId, async ctx => {
+    const state = await svc.prepare(driverId, ctx);
+    if (!ctx.config.enabled || !ctx.config.onlinePaymentEnabled) svc.fail('Online settlement disabled', 'SETTLEMENT_DISABLED');
+    if (svc.reviewRequired(state)) svc.fail('Driver balance requires review', 'RECONCILIATION_REQUIRED');
+    const previous = key ? await Settlement.findOne({ idempotencyKey: key }).session(ctx.session) : null;
+    const active = previous || await Settlement.findOne({ driverId, settlementType: 'RAZORPAY_PAYMENT', paymentStatus: { $in: ['PENDING', 'PROCESSING'] } }).session(ctx.session);
+    if (active) {
+      if ((requested != null && requested !== active.amountPaise) || String(earningId || '') !== String(active.targetEarningId || '')) svc.fail('An order with a different amount or target exists', 'ORDER_PENDING');
+      if (!active.razorpayOrderId) svc.fail('Order awaiting reconciliation', 'ORDER_RECONCILIATION_REQUIRED', 503);
+      return { record: active, created: false };
     }
-
-    targetAmount = earning.cashPlatformReceivable?.amount ?? earning.platformFee ?? 0;
-    targetEarningIds = [earning._id.toString()];
-  } else {
-    const outstandingEarnings = await AdminEarnings.find({
-      driverId,
-      'cashPlatformReceivable.status': 'outstanding',
-    }).sort({ rideDate: 1 });
-
-    const totalOutstanding = outstandingEarnings.reduce(
-      (sum, e) => sum + (e.cashPlatformReceivable?.amount ?? e.platformFee ?? 0),
-      0
-    );
-
-    if (totalOutstanding <= 0 || outstandingEarnings.length === 0) {
-      throw new AppError('Driver has no outstanding cash platform dues', 400, {
-        code: 'NO_OUTSTANDING_DUES',
-      });
-    }
-
-    if (amount !== undefined && amount !== null) {
-      const parsedAmount = Number(amount);
-      if (isNaN(parsedAmount) || parsedAmount <= 0) {
-        throw new AppError('Invalid payment amount', 400, { code: 'INVALID_AMOUNT' });
-      }
-      if (parsedAmount > totalOutstanding) {
-        throw new AppError(
-          `Amount exceeds total outstanding dues of ₹${totalOutstanding.toFixed(2)}`,
-          400,
-          { code: 'AMOUNT_EXCEEDS_DUES' }
-        );
-      }
-      targetAmount = parsedAmount;
-    } else {
-      targetAmount = totalOutstanding;
-    }
-
-    targetEarningIds = outstandingEarnings.map((e) => e._id.toString());
-  }
-
-  // Ensure minimum amount is at least 1 INR (100 paise)
-  targetAmount = Math.round(targetAmount * 100) / 100;
-  if (targetAmount < 1) {
-    throw new AppError('Minimum payment amount is ₹1.00', 400, { code: 'AMOUNT_BELOW_MINIMUM' });
-  }
-
-  const amountInPaise = Math.round(targetAmount * 100);
-  const receipt = `drv_due_${driverId.toString().slice(-6)}_${Date.now()}`;
-
-  const orderPayload = {
-    amount: amountInPaise,
-    currency: 'INR',
-    receipt,
-    notes: {
-      type: 'driver_cash_platform_fee_settlement',
-      driverId: String(driverId),
-      targetEarningIds: targetEarningIds.slice(0, 20).join(','),
-      earningId: earningId ? String(earningId) : 'ALL',
-    },
-  };
-
-  logger.info(`[Driver Razorpay Settlement] Creating order for driver ${driverId}`, {
-    targetAmount,
-    amountInPaise,
-    targetEarningIdsCount: targetEarningIds.length,
-    earningId: earningId || 'ALL',
+    const dues = state.rows.filter(e => !earningId || String(e._id) === String(earningId)).reduce((n, e) => n + e.settlement.duesPaise, 0);
+    const value = requested ?? dues;
+    if (!dues) svc.fail('No outstanding company dues', 'NO_OUTSTANDING_DUES', 400);
+    if (value > dues) svc.fail('Amount exceeds dues', 'AMOUNT_EXCEEDS_DUES', 400);
+    if (value < paise(ctx.config.minimumPaymentAmount)) svc.fail('Amount below minimum', 'AMOUNT_BELOW_MINIMUM', 400);
+    if (!ctx.config.partialPaymentAllowed && value !== dues) svc.fail('Partial payment disabled', 'PARTIAL_PAYMENT_DISABLED', 400);
+    const record = await svc.recordSettlementTransaction({ driverId, settlementType: 'RAZORPAY_PAYMENT', paymentMethod: 'RAZORPAY', paymentStatus: 'PROCESSING', settledAt: null, amountPaise: value, targetEarningId: earningId, ...(key ? { idempotencyKey: key } : {}) }, state.rows, ctx.session, calculateDriverSettlementBalance(state.rows));
+    return { record, created: true };
   });
-
-  const order = await razorpayInstance.orders.create(orderPayload);
-
-  return {
-    orderId: order.id,
-    amount: targetAmount,
-    amountInPaise: order.amount,
-    currency: 'INR',
-    key,
-    receipt,
-    targetEarningIds,
-    earningId: earningId || null,
-  };
-}
-
-/**
- * Verify Razorpay payment and settle driver cash platform fee dues.
- * @param {Object} params
- * @param {string} params.driverId
- * @param {string} params.razorpayOrderId
- * @param {string} params.razorpayPaymentId
- * @param {string} params.razorpaySignature
- * @param {string} [params.earningId]
- */
-async function verifyAndSettleDriverDues({
-  driverId,
-  razorpayOrderId,
-  razorpayPaymentId,
-  razorpaySignature,
-  earningId,
-}) {
-  if (!driverId || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
-    throw new AppError('Missing required payment verification parameters', 400, {
-      code: 'MISSING_PAYMENT_PARAMS',
-    });
-  }
-
-  const { secret } = getRazorpayConfig();
-  const razorpayInstance = getRazorpayInstance();
-  if (!razorpayInstance || !secret) {
-    throw new AppError('Payment gateway unavailable', 503, { code: 'GATEWAY_UNAVAILABLE' });
-  }
-
-  // 1. Cryptographically verify signature
-  const hmac = crypto.createHmac('sha256', secret);
-  hmac.update(`${razorpayOrderId}|${razorpayPaymentId}`);
-  const expectedSignature = hmac.digest('hex');
-
-  if (expectedSignature !== razorpaySignature) {
-    logger.warn('[Driver Razorpay Settlement] Invalid payment signature', {
-      driverId,
-      razorpayOrderId,
-      razorpayPaymentId,
-    });
-    throw new AppError('Invalid payment signature', 400, { code: 'INVALID_SIGNATURE' });
-  }
-
-  // 2. Fetch payment from Razorpay to verify status and amount
-  let payment;
+  if (!result.created) return checkout(result.record);
+  const r = result.record;
   try {
-    payment = await razorpayInstance.payments.fetch(razorpayPaymentId);
-  } catch (err) {
-    logger.error('[Driver Razorpay Settlement] Failed to fetch payment from Razorpay', {
-      error: err.message,
-      razorpayPaymentId,
+    const order = await instance.orders.create({ amount: r.amountPaise, currency: 'INR', receipt: String(r._id), notes: { type: 'DRIVER_DUES_SETTLEMENT', driverId: String(driverId), settlementId: String(r._id) } });
+    if (order.amount !== r.amountPaise || order.currency !== 'INR') throw new Error('Gateway order mismatch');
+    await svc.withDriverTransaction(driverId, async ({ session }) => {
+      await Settlement.updateOne({ _id: r._id, paymentStatus: 'PROCESSING' }, { $set: { razorpayOrderId: order.id, paymentStatus: 'PENDING' } }, { session });
     });
-    throw new AppError('Failed to verify payment with gateway', 502, {
-      code: 'GATEWAY_FETCH_FAILED',
-    });
+    r.razorpayOrderId = order.id;
+    return checkout(r);
+  } catch (error) {
+    // A timeout may mean Razorpay accepted the order. Never blindly retry creation.
+    await Settlement.updateOne({ _id: r._id }, { $set: { reconciliationRequired: true, failureReason: 'Gateway order creation requires reconciliation' } });
+    svc.fail('Order creation requires reconciliation; retry with the same key', 'ORDER_RECONCILIATION_REQUIRED', 503);
   }
-
-  if (payment.status !== 'captured') {
-    logger.warn('[Driver Razorpay Settlement] Payment not captured', {
-      driverId,
-      status: payment.status,
-      razorpayPaymentId,
-    });
-    throw new AppError(`Payment not captured. Status: ${payment.status}`, 400, {
-      code: 'PAYMENT_NOT_CAPTURED',
-    });
-  }
-
-  // 3. Idempotency Check: Verify if this paymentId was already used
-  const existingSettlement = await AdminEarnings.findOne({
-    'cashPlatformReceivable.razorpayPaymentId': razorpayPaymentId,
-  });
-
-  if (existingSettlement) {
-    logger.info('[Driver Razorpay Settlement] Idempotent request: paymentId already settled', {
-      driverId,
-      razorpayPaymentId,
-    });
-    const remainingDues = await AdminEarnings.find({
-      driverId,
-      'cashPlatformReceivable.status': 'outstanding',
-    });
-    const remainingTotal = remainingDues.reduce(
-      (sum, e) => sum + (e.cashPlatformReceivable?.amount ?? e.platformFee ?? 0),
-      0
-    );
-
-    return {
-      success: true,
-      idempotent: true,
-      message: 'Payment was already verified and settled',
-      paymentId: razorpayPaymentId,
-      totalSettled: Number(payment.amount) / 100,
-      remainingOutstanding: Math.round(remainingTotal * 100) / 100,
-      settledEarnings: [existingSettlement._id.toString()],
-    };
-  }
-
-  const paymentAmountInRupees = Math.round((Number(payment.amount) / 100) * 100) / 100;
-  let remainingPaidAmount = paymentAmountInRupees;
-  const settledEarningsList = [];
-
-  const now = new Date();
-
-  // 4. Settle specific earning or distribute FIFO across outstanding dues
-  if (earningId) {
-    const earning = await AdminEarnings.findOne({
-      _id: earningId,
-      driverId,
-      'cashPlatformReceivable.status': 'outstanding',
-    });
-
-    if (earning) {
-      earning.cashPlatformReceivable.status = 'settled';
-      earning.cashPlatformReceivable.collectedAt = now;
-      earning.cashPlatformReceivable.paymentMethod = 'RAZORPAY';
-      earning.cashPlatformReceivable.razorpayOrderId = razorpayOrderId;
-      earning.cashPlatformReceivable.razorpayPaymentId = razorpayPaymentId;
-      earning.cashPlatformReceivable.razorpaySignature = razorpaySignature;
-      earning.cashPlatformReceivable.notes = `Paid online via Razorpay (${razorpayPaymentId})`;
-      earning.driverPayoutEligible = false; // Cash ride driver share remains offline
-      await earning.save();
-
-      settledEarningsList.push({
-        earningId: earning._id.toString(),
-        settledAmount: earning.cashPlatformReceivable.amount,
-        status: 'settled',
-      });
-    }
-  } else {
-    const outstandingEarnings = await AdminEarnings.find({
-      driverId,
-      'cashPlatformReceivable.status': 'outstanding',
-    }).sort({ rideDate: 1 }); // FIFO: oldest ride date first
-
-    for (const earning of outstandingEarnings) {
-      if (remainingPaidAmount <= 0) break;
-
-      const dueAmount = earning.cashPlatformReceivable?.amount ?? earning.platformFee ?? 0;
-
-      if (remainingPaidAmount >= dueAmount) {
-        // Full settlement for this earning
-        earning.cashPlatformReceivable.status = 'settled';
-        earning.cashPlatformReceivable.collectedAt = now;
-        earning.cashPlatformReceivable.paymentMethod = 'RAZORPAY';
-        earning.cashPlatformReceivable.razorpayOrderId = razorpayOrderId;
-        earning.cashPlatformReceivable.razorpayPaymentId = razorpayPaymentId;
-        earning.cashPlatformReceivable.razorpaySignature = razorpaySignature;
-        earning.cashPlatformReceivable.notes = `Paid online via Razorpay (${razorpayPaymentId})`;
-        earning.driverPayoutEligible = false;
-        await earning.save();
-
-        remainingPaidAmount = Math.round((remainingPaidAmount - dueAmount) * 100) / 100;
-        settledEarningsList.push({
-          earningId: earning._id.toString(),
-          settledAmount: dueAmount,
-          status: 'settled',
-        });
-      } else {
-        // Partial settlement for this earning: deduct paid amount
-        const newDue = Math.round((dueAmount - remainingPaidAmount) * 100) / 100;
-        earning.cashPlatformReceivable.amount = newDue;
-        earning.cashPlatformReceivable.notes = `Partial payment of ₹${remainingPaidAmount} via Razorpay (${razorpayPaymentId}). Remaining: ₹${newDue}`;
-        await earning.save();
-
-        settledEarningsList.push({
-          earningId: earning._id.toString(),
-          settledAmount: remainingPaidAmount,
-          status: 'partial',
-          remainingDue: newDue,
-        });
-        remainingPaidAmount = 0;
-      }
-    }
-  }
-
-  // 5. Calculate remaining total outstanding balance
-  const remainingDues = await AdminEarnings.find({
-    driverId,
-    'cashPlatformReceivable.status': 'outstanding',
-  });
-  const remainingOutstanding = remainingDues.reduce(
-    (sum, e) => sum + (e.cashPlatformReceivable?.amount ?? e.platformFee ?? 0),
-    0
-  );
-
-  logger.info('[Driver Razorpay Settlement] Dues successfully settled', {
-    driverId,
-    totalSettled: paymentAmountInRupees,
-    settledCount: settledEarningsList.length,
-    remainingOutstanding: Math.round(remainingOutstanding * 100) / 100,
-    razorpayPaymentId,
-  });
-
-  // 6. Realtime Socket Event
-  try {
-    const { getSocketIO } = require('./socket');
-    const io = getSocketIO();
-    if (io) {
-      io.to(`driver_${driverId}`).emit('cashDuesSettled', {
-        driverId,
-        totalSettled: paymentAmountInRupees,
-        remainingOutstanding: Math.round(remainingOutstanding * 100) / 100,
-        settledEarningsCount: settledEarningsList.length,
-        paymentId: razorpayPaymentId,
-        timestamp: now.toISOString(),
-      });
-      io.to('admin').emit('driverCashDuesSettled', {
-        driverId,
-        totalSettled: paymentAmountInRupees,
-        remainingOutstanding: Math.round(remainingOutstanding * 100) / 100,
-        paymentId: razorpayPaymentId,
-        timestamp: now.toISOString(),
-      });
-    }
-  } catch (socketErr) {
-    logger.warn('[Driver Razorpay Settlement] Failed to emit socket event', {
-      error: socketErr.message,
-    });
-  }
-
-  return {
-    success: true,
-    message: 'Cash platform fees settled successfully via Razorpay',
-    paymentId: razorpayPaymentId,
-    orderId: razorpayOrderId,
-    totalSettled: paymentAmountInRupees,
-    remainingOutstanding: Math.round(remainingOutstanding * 100) / 100,
-    settledEarnings: settledEarningsList,
-  };
 }
-
-module.exports = {
-  getRazorpayConfig,
-  getRazorpayInstance,
-  createDriverDuesOrder,
-  verifyAndSettleDriverDues,
-};
+function validateCapturedPayment(r, p, driverId) {
+  if (String(r.driverId) !== String(driverId)) svc.fail('Order does not belong to driver', 'ORDER_NOT_FOUND', 404);
+  if (p.order_id !== r.razorpayOrderId || typeof p.id !== 'string') svc.fail('Payment order mismatch', 'PAYMENT_ORDER_MISMATCH', 400);
+  if (!['captured', 'refunded'].includes(p.status)) svc.fail('Payment is not captured', 'PAYMENT_NOT_CAPTURED', 400);
+  if (p.amount !== r.amountPaise || !Number.isSafeInteger(p.amount)) svc.fail('Payment amount mismatch', 'PAYMENT_AMOUNT_MISMATCH', 400);
+  if (p.currency !== 'INR') svc.fail('Payment currency mismatch', 'PAYMENT_CURRENCY_MISMATCH', 400);
+}
+async function settleCapturedPayment({ driverId, razorpayOrderId, payment }) {
+  return svc.withDriverTransaction(driverId, async ctx => {
+    const r = await Settlement.findOne({ driverId, razorpayOrderId }).session(ctx.session);
+    if (!r) svc.fail('Settlement order not found', 'ORDER_NOT_FOUND', 404);
+    validateCapturedPayment(r, payment, driverId);
+    if (r.razorpayPaymentId && r.razorpayPaymentId !== payment.id) svc.fail('Order already has another payment', 'PAYMENT_CONFLICT');
+    const state = await svc.prepare(driverId, ctx);
+    if (['SUCCESS', 'REFUNDED'].includes(r.paymentStatus)) return r;
+    r.razorpayPaymentId = payment.id;
+    return svc.collectInTransaction({ driverId, amountPaise: r.amountPaise, earningId: r.targetEarningId, record: r, holdAllocation: svc.reviewRequired(state) }, state, ctx);
+  });
+}
+async function verifyAndSettleDriverDues({ driverId, razorpayOrderId, razorpayPaymentId, razorpaySignature, earningId }) {
+  if (![driverId, razorpayOrderId, razorpayPaymentId, razorpaySignature].every(v => typeof v === 'string' && v.length)) svc.fail('Missing payment parameters', 'MISSING_PAYMENT_PARAMS', 400);
+  const instance = gateway();
+  const r = await Settlement.findOne({ driverId, razorpayOrderId });
+  if (!r) svc.fail('Settlement order not found', 'ORDER_NOT_FOUND', 404);
+  if (earningId && String(r.targetEarningId) !== String(earningId)) svc.fail('Settlement target mismatch', 'TARGET_MISMATCH', 400);
+  if (!verifySignature(razorpayOrderId + '|' + razorpayPaymentId, razorpaySignature, getRazorpayConfig().secret)) svc.fail('Invalid payment signature', 'INVALID_SIGNATURE', 400);
+  const payment = await instance.payments.fetch(razorpayPaymentId);
+  const settled = await settleCapturedPayment({ driverId, razorpayOrderId, payment });
+  if (payment.amount_refunded > 0) await reconcilePaymentRefunds(settled, instance);
+  const current = await Settlement.findById(settled._id);
+  const summary = await svc.processAutomaticAdjustment(driverId);
+  return { success: true, message: 'Driver dues payment recorded', settlementId: current._id, paymentId: current.razorpayPaymentId, orderId: current.razorpayOrderId, totalSettled: current.creditAllocations.reduce((n, a) => n + a.amountPaise, 0) / 100, unallocatedAmount: current.unallocatedPaise / 100, refundedAmount: current.refundedPaise / 100, remainingOutstanding: summary.outstandingCompanyDues, settledEarnings: current.creditAllocations.map(a => ({ earningId: a.earningId, settledAmount: a.amountPaise / 100 })), paymentStatus: current.paymentStatus };
+}
+async function refundDuesPayment(record, refund) {
+  if (refund.status !== 'processed') return;
+  if (refund.payment_id !== record.razorpayPaymentId || refund.currency !== 'INR' || !Number.isSafeInteger(refund.amount) || refund.amount <= 0) svc.fail('Invalid refund', 'REFUND_MISMATCH', 400);
+  return svc.withDriverTransaction(record.driverId, async ctx => {
+    const existing = await Settlement.findOne({ gatewayRefundId: refund.id }).session(ctx.session);
+    if (existing) return existing;
+    const original = await Settlement.findById(record._id).session(ctx.session);
+    if (original.refundedPaise + refund.amount > original.amountPaise) svc.fail('Refund exceeds payment', 'REFUND_MISMATCH');
+    const state = await svc.loadAndReconcile(original.driverId, ctx.session);
+    const before = calculateDriverSettlementBalance(state.rows);
+    const prior = await Settlement.find({ reversalOf: original._id, settlementType: 'REFUND' }).session(ctx.session).lean();
+    let remaining = refund.amount;
+    const excess = Math.min(remaining, original.unallocatedPaise);
+    original.unallocatedPaise -= excess;
+    remaining -= excess;
+    const allocations = [];
+    for (const a of original.creditAllocations) {
+      const used = prior.reduce((sum, r) => sum + r.debitAllocations.filter(x => String(x.earningId) === String(a.earningId)).reduce((n, x) => n + x.amountPaise, 0), 0);
+      const amount = Math.min(remaining, a.amountPaise - used);
+      if (!amount) continue;
+      const row = state.rows.find(r => String(r._id) === String(a.earningId));
+      if (!row) svc.fail('Refund source missing', 'RECONCILIATION_REQUIRED');
+      row.settlement.duesPaise += amount;
+      svc.syncCash(row);
+      await svc.saveRow(row, ctx.session);
+      allocations.push({ earningId: a.earningId, rideId: a.rideId, amountPaise: amount });
+      remaining -= amount;
+      if (!remaining) break;
+    }
+    if (remaining) svc.fail('Refund cannot be reconciled', 'RECONCILIATION_REQUIRED');
+    original.refundedPaise += refund.amount;
+    original.notifiedAt = null;
+    original.paymentStatus = original.refundedPaise === original.amountPaise ? 'REFUNDED' : 'SUCCESS';
+    original.reconciliationRequired = original.unallocatedPaise > 0;
+    await original.save({ session: ctx.session });
+    const tx = await svc.recordSettlementTransaction({ driverId: original.driverId, settlementType: 'REFUND', amountPaise: refund.amount, reversalOf: original._id, gatewayRefundId: refund.id, idempotencyKey: 'refund:' + refund.id, debitAllocations: allocations, notes: 'Gateway processed refund' }, state.rows, ctx.session, before);
+    await svc.adjustInTransaction(original.driverId, state, ctx.session, ctx.config);
+    return tx;
+  });
+}
+async function reconcilePaymentRefunds(record, instance = gateway()) {
+  for (let skip = 0; ; skip += 100) {
+    const page = await instance.payments.fetchMultipleRefund(record.razorpayPaymentId, { count: 100, skip });
+    for (const refund of page.items || []) await refundDuesPayment(record, refund);
+    if ((page.items || []).length < 100) break;
+  }
+}
+async function handleDriverDuesWebhook(body) {
+  const payment = body.payload?.payment?.entity, refund = body.payload?.refund?.entity, order = body.payload?.order?.entity;
+  const orderId = payment?.order_id || order?.id;
+  let r = orderId ? await Settlement.findOne({ razorpayOrderId: orderId }) : null;
+  if (!r && refund?.payment_id) {
+    r = await Settlement.findOne({ razorpayPaymentId: refund.payment_id });
+    if (!r) {
+      const p = await gateway().payments.fetch(refund.payment_id);
+      r = await Settlement.findOne({ razorpayOrderId: p.order_id });
+      if (r) r = await settleCapturedPayment({ driverId: r.driverId, razorpayOrderId: r.razorpayOrderId, payment: p });
+    }
+  }
+  if (!r) {
+    if (['DRIVER_DUES_SETTLEMENT', 'driver_cash_platform_fee_settlement'].includes(payment?.notes?.type || order?.notes?.type)) svc.fail('Order awaiting reconciliation', 'ORDER_RECONCILIATION_REQUIRED', 503);
+    return false;
+  }
+  if (['payment.captured', 'order.paid'].includes(body.event)) {
+    let captured = payment;
+    if (!captured) captured = (await gateway().orders.fetchPayments(r.razorpayOrderId)).items.find(p => ['captured', 'refunded'].includes(p.status));
+    if (!captured) svc.fail('Captured payment unavailable', 'PAYMENT_NOT_CAPTURED', 503);
+    captured = await gateway().payments.fetch(captured.id);
+    r = await settleCapturedPayment({ driverId: r.driverId, razorpayOrderId: r.razorpayOrderId, payment: captured });
+    if (captured.amount_refunded > 0) await reconcilePaymentRefunds(r);
+  } else if (body.event === 'payment.failed') {
+    await svc.withDriverTransaction(r.driverId, async ({ session }) => {
+      await Settlement.updateOne({ _id: r._id, paymentStatus: { $in: ['PENDING', 'PROCESSING'] } }, { $set: { paymentStatus: 'FAILED', failureReason: 'Gateway payment failed' } }, { session });
+    });
+  } else if (body.event === 'refund.processed') await refundDuesPayment(r, await gateway().refunds.fetch(refund.id));
+  return true;
+}
+module.exports = { getRazorpayConfig, getRazorpayInstance, verifySignature, validateCapturedPayment, createDriverDuesOrder, verifyAndSettleDriverDues, settleCapturedPayment, refundDuesPayment, reconcilePaymentRefunds, handleDriverDuesWebhook };
 

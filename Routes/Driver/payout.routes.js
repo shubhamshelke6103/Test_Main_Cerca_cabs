@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const { financialDriverAuth } = require('../../middleware/driverFinancialAuth');
+router.use('/:driverId/payout', financialDriverAuth);
 const {
   getAvailableBalance,
   requestPayout,
@@ -20,6 +22,12 @@ router.get('/:driverId/payout/available-balance', getAvailableBalance);
  * @desc    Request payout
  */
 router.post('/:driverId/payout/request', requestPayout);
+router.post('/:driverId/payout/:payoutId/cancel', async (req, res, next) => {
+  try {
+    const payout = await require('../../utils/driverAutoSettlement.service').transitionPayout(req.params.payoutId, 'CANCELLED', {}, req.driverId);
+    res.json({ success: true, data: { payout } });
+  } catch (error) { next(error); }
+});
 
 /**
  * @route   GET /api/drivers/:driverId/payout/history

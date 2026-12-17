@@ -242,6 +242,7 @@ const verifyPendingDuesRazorpay = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid payment payload' })
     }
     const payment = await razorpayInstance.payments.fetch(razorpay_payment_id)
+    await require('../../utils/customerPaymentPurpose').assertCustomerPayment(payment)
     if (payment.status !== 'captured') {
       return res.status(400).json({
         success: false,

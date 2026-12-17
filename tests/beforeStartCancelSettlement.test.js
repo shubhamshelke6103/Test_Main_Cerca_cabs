@@ -64,11 +64,11 @@ test('splitBeforeStartCancelPrepaid: hybrid consumes razorpay then refunds remai
   assert.equal(split.razorpayRefund, 50)
 })
 
-test('computePlatformSplitFromGrossFare uses the ride formula', () => {
+test('computePlatformSplitFromGrossFare uses configured commission percentages', () => {
   const { platformFee, driverEarning } = computePlatformSplitFromGrossFare(100, {
     platformFees: 20,
     driverCommissions: 80
   })
-  assert.equal(platformFee, 5)
-  assert.equal(driverEarning, 95)
+  assert.equal(platformFee, 20)
+  assert.equal(driverEarning, 80)
 })

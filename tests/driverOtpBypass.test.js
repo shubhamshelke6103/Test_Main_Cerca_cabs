@@ -88,11 +88,11 @@ describe('Driver OTP Bypass Direct Login', () => {
     assert.equal(fetchCallCount, 0, 'No MSG91 OTP call must be made')
   })
 
-  test('POST /drivers/login directly logs in for 9403884093 without sending OTP', async () => {
+  test('POST /drivers/login directly logs in for 9403884095 without sending OTP', async () => {
     const mockDriver = {
-      _id: 'mock_driver_9403884093',
-      phone: '9403884093',
-      email: 'driver9403884093@cerca.app',
+      _id: 'mock_driver_9403884095',
+      phone: '9403884095',
+      email: 'driver9403884095@cerca.app',
       isActive: true,
       approvalStatus: 'approved',
       save: async function () { return this }
@@ -100,7 +100,7 @@ describe('Driver OTP Bypass Direct Login', () => {
     Driver.findOne = async () => mockDriver
 
     const req = {
-      body: { phoneNumber: '+919403884093' }
+      body: { phoneNumber: '+919403884095' }
     }
 
     const { status, data } = await invokeController(loginDriver, req)
@@ -108,7 +108,7 @@ describe('Driver OTP Bypass Direct Login', () => {
     assert.equal(status, 200)
     assert.equal(data.success, true)
     assert.equal(data.directLogin, true)
-    assert.equal(data.phone, '9403884093')
+    assert.equal(data.phone, '9403884095')
     assert.ok(data.token, 'Should issue a JWT token')
     assert.equal(fetchCallCount, 0, 'No MSG91 OTP call must be made')
   })

@@ -310,6 +310,7 @@ function initializeSocket (server) {
   logger.info('🟢 Socket.IO Redis adapter enabled (multi-server ready)')
 
   io.on('connection', socket => {
+    require('./driverSettlementNotifications').registerFinancialSocket(socket)
     logger.info(`Socket connected: ${socket.id}`)
 
     // ============================
@@ -1659,14 +1660,14 @@ function initializeSocket (server) {
             const Razorpay = require('razorpay')
             // Live keys (default fallback)
             const razorpayKey =
-              process.env.RAZORPAY_ID || 'rzp_live_S6q5OGF0WYChTn'
+              process.env.RAZORPAY_ID
             const razorpaySecret =
-              process.env.RAZORPAY_SECRET || 'EZv5VecWiWi0FLyffYLDTM3H'
+              process.env.RAZORPAY_SECRET
             // Test keys (commented out for production)
             // const razorpayKey =
-            //   process.env.RAZORPAY_ID || 'rzp_test_Rp3ejYlVfY449V'
+            //   process.env.RAZORPAY_ID
             // const razorpaySecret =
-            //   process.env.RAZORPAY_SECRET || 'FORM4hrZrQO8JFIiYsQSC83N'
+            //   process.env.RAZORPAY_SECRET
             const razorpayInstance = new Razorpay({
               key_id: razorpayKey,
               key_secret: razorpaySecret
@@ -1677,10 +1678,10 @@ function initializeSocket (server) {
               data.razorpayPaymentId
             )
 
+            await require('./customerPaymentPurpose').assertCustomerPayment(payment)
             // Verify payment status
             if (
-              payment.status !== 'captured' &&
-              payment.status !== 'authorized'
+              payment.status !== 'captured'
             ) {
               logger.warn(
                 `Razorpay payment not captured - Payment ID: ${data.razorpayPaymentId}, Status: ${payment.status}`
@@ -1710,7 +1711,7 @@ function initializeSocket (server) {
               return
             }
 
-            if (Math.abs(paymentAmount - expectedAmount) > 0.01) {
+            if (payment.currency !== 'INR' || payment.amount !== Math.round(expectedAmount * 100)) {
               logger.warn(
                 `Payment amount mismatch - Payment: ₹${paymentAmount}, Expected: ₹${expectedAmount}`
               )
@@ -5105,6 +5106,7 @@ async function storeRideEarnings (ride, retryCount = 0) {
     // Check if earnings already stored (prevent duplicates)
     const existing = await AdminEarnings.findOne({ rideId: rideId })
     if (existing) {
+      await require('./adminEarningsSettlement').syncAdminEarningsAfterRidePaid(rideId)
       logger.info(
         `storeRideEarnings: Earnings already stored for rideId: ${rideId}`
       )
@@ -5140,7 +5142,7 @@ async function storeRideEarnings (ride, retryCount = 0) {
     const {
       platformFee: roundedPlatformFee,
       driverEarning: roundedDriverEarning
-    } = computeRideEarningsSplit(grossFare)
+    } = computeRideEarningsSplit(grossFare, (await require('../Models/Admin/settings.modal').findOne())?.pricingConfigurations || {})
 
     // Structured logging for earnings calculation
     logger.info('earnings.calculated', {
@@ -5187,13 +5189,15 @@ async function storeRideEarnings (ride, retryCount = 0) {
 
     const earnings = await AdminEarnings.findOneAndUpdate(
       { rideId: rideId }, // Query condition
-      earningPayload,
+      { $setOnInsert: earningPayload },
       {
         upsert: true, // Create if doesn't exist
         new: true, // Return updated document
         setDefaultsOnInsert: true // Apply defaults on insert
       }
     )
+
+    await require('./adminEarningsSettlement').syncAdminEarningsAfterRidePaid(rideId)
 
     logger.info(
       `storeRideEarnings: Earnings stored successfully - rideId: ${rideId}, driverId: ${driverId}, grossFare: ₹${grossFare}, platformFee: ₹${earnings.platformFee}, driverEarning: ₹${earnings.driverEarning}`

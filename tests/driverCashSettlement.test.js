@@ -1,5 +1,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
+process.env.RAZORPAY_ID = 'rzp_test_fixture';
+process.env.RAZORPAY_SECRET = 'fixture-secret';
 const {
   getRazorpayConfig,
   getRazorpayInstance,
@@ -150,4 +152,3 @@ function createEarning(id, overrides) {
 
   console.log('driverCashSettlement.test.js: All tests passed successfully! ✅');
 })();
-

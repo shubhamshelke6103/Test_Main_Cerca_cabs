@@ -27,3 +27,10 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Private keys and local settlement test databases
+*.pem
+*-key
+*.key
+.settlement-test/
+settlement-migration-report*.json

@@ -59,6 +59,7 @@ const refundPayment = async (req, res) => {
     ride.paymentStatus = 'refunded';
     if (reason) ride.cancellationReason = reason;
     await ride.save();
+    await require('../../utils/adminEarningsSettlement').syncAdminEarningsAfterRidePaid(ride._id);
 
     if (ride.walletAmountUsed > 0) {
       const user = await User.findById(ride.rider);
@@ -124,53 +125,11 @@ const listPayouts = async (req, res) => {
   }
 };
 
-const processPayout = async (req, res) => {
+const processPayout = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    const { status, transactionId, transactionReference, failureReason, notes } = req.body;
-
-    const allowed = ['PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED'];
-    if (!allowed.includes(status)) {
-      return res.status(400).json({ message: 'Invalid payout status' });
-    }
-
-    const payout = await Payout.findById(id);
-    if (!payout) {
-      return res.status(404).json({ message: 'Payout not found' });
-    }
-
-    if (status === 'COMPLETED' && payout.relatedEarnings?.length) {
-      const duplicate = await Payout.find({
-        status: 'COMPLETED',
-        _id: { $ne: payout._id },
-        relatedEarnings: { $in: payout.relatedEarnings },
-      })
-        .select('_id')
-        .lean();
-
-      if (duplicate.length > 0) {
-        return res.status(400).json({
-          message: 'Some earnings are already included in another completed payout',
-          data: { payoutIds: duplicate.map((p) => p._id) },
-        });
-      }
-    }
-
-    payout.status = status;
-    payout.processedAt = new Date();
-    payout.processedBy = req.adminId;
-    if (transactionId) payout.transactionId = transactionId;
-    if (transactionReference) payout.transactionReference = transactionReference;
-    if (failureReason) payout.failureReason = failureReason;
-    if (notes) payout.notes = notes;
-
-    await payout.save();
-
-    res.status(200).json({ message: 'Payout updated', payout });
-  } catch (error) {
-    logger.error('Error processing payout:', error);
-    res.status(500).json({ message: 'Error processing payout', error: error.message });
-  }
+    const payout = await require('../../utils/driverAutoSettlement.service').transitionPayout(req.params.id, req.body.status, { ...req.body, processedBy: req.adminId });
+    res.json({ message: 'Payout updated', payout });
+  } catch (error) { next(error); }
 };
 
 const listVendorPayouts = async (req, res) => {

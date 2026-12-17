@@ -246,6 +246,12 @@ const updateSettings = async (req, res) => {
             };
         }
 
+        if (req.body.driverSettlementConfigurations) {
+            updateData.driverSettlementConfigurations = { ...existingSettings.driverSettlementConfigurations, ...req.body.driverSettlementConfigurations };
+            if (updateData.driverSettlementConfigurations.restrictNewRidesOnOverdue === true) {
+                return res.status(400).json({ message: 'Ride restrictions require an approved enforcement policy; keep disabled' });
+            }
+        }
         // Validate vehicleServices if provided
         if (updateData.vehicleServices) {
             const vehicleServices = updateData.vehicleServices;
