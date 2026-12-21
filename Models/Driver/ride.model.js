@@ -104,6 +104,13 @@ const rideSchema = new mongoose.Schema(
     fareAtBooking: { type: Number, default: null },
     estimatedDistanceInKm: Number,
     actualDistanceInKm: Number,
+    /** Where the finalized distance came from; used for audit/debugging. */
+    actualDistanceSource: {
+      type: String,
+      enum: ['gps_route', 'estimated_fallback'],
+      default: null
+    },
+    actualDistanceGpsPoints: { type: Number, default: 0, min: 0 },
     distanceInKm: Number,
     /** Driver GPS at accept (Point A). */
     driverAcceptLocation: {
@@ -244,6 +251,9 @@ const rideSchema = new mongoose.Schema(
     actualEndTime: Date,
     estimatedDuration: Number,
     actualDuration: Number,
+    /** Internal atomic guard for duplicate stop-OTP/completion events. */
+    completionInProgress: { type: Boolean, default: false, select: false },
+    completionClaimedAt: { type: Date, default: null, select: false },
     estimatedArrivalTime: Date,
     driverArrivedAt: Date,
     /** Same instant as actualStartTime when start OTP verified */
@@ -556,6 +566,19 @@ const rideSchema = new mongoose.Schema(
    ⭐ ENTERPRISE VALIDATION HOOK
 ===================================================== */
 rideSchema.pre('validate', function (next) {
+
+  // Capture booking values once at creation so completion can safely update
+  // legacy distanceInKm/fare without losing the original quote.
+  if (this.fareAtBooking == null && Number.isFinite(Number(this.fare)) && Number(this.fare) >= 0) {
+    this.fareAtBooking = Number(this.fare)
+  }
+  if (
+    this.estimatedDistanceInKm == null &&
+    Number.isFinite(Number(this.distanceInKm)) &&
+    Number(this.distanceInKm) >= 0
+  ) {
+    this.estimatedDistanceInKm = Number(this.distanceInKm)
+  }
 
   // Remove passenger data if ride is SELF
   if (this.rideFor === 'SELF') {

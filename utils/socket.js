@@ -3346,7 +3346,7 @@ function initializeSocket (server) {
         logger.info(
           `rideCompleted event - rideId: ${data?.rideId}, fare: ${data?.fare}`
         )
-        const { rideId, fare, otp, confirmEarlyEnd, idempotencyToken } = data || {}
+        const { rideId, fare, otp, confirmEarlyEnd, idempotencyToken, location } = data || {}
         const isInProgressStatus = status =>
           status === 'in_progress' || status === 'ongoing'
         if (!rideId) {
@@ -3457,6 +3457,19 @@ function initializeSocket (server) {
             fare || 'not provided'
           }`
         )
+
+        // Flutter clients may include a final driver location with the
+        // completion event. This is additive; server-side validation is still
+        // applied before the point can affect billing.
+        if (location) {
+          try {
+            await appendRideRoutePoint(rideId, location)
+          } catch (routeError) {
+            logger.warn(
+              `rideCompleted: final client GPS point ignored for ride ${rideId}: ${routeError.message}`
+            )
+          }
+        }
 
         // completeRide internally calls updateRideEndTime and recalculates fare
         const completionOptions = {}

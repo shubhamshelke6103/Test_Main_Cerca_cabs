@@ -60,6 +60,21 @@ const IN_PROGRESS_DRIVER_LOC_MAX_AGE_MS = Number(
 const IN_PROGRESS_ROUTE_POINT_MAX_AGE_MS = Number(
   process.env.IN_PROGRESS_ROUTE_POINT_MAX_AGE_MS || 10 * 60 * 1000
 )
+// GPS route points are deliberately filtered conservatively. The filter does
+// not inspect heading, so U-turns and diversions remain billable; it only
+// removes points that cannot be reached at a plausible vehicle speed.
+const ROUTE_MAX_SPEED_KMH = Math.max(
+  60,
+  Number(process.env.RIDE_ROUTE_MAX_SPEED_KMH || 180)
+)
+const ROUTE_MAX_SEGMENT_KM = Math.max(
+  5,
+  Number(process.env.RIDE_ROUTE_MAX_SEGMENT_KM || 20)
+)
+const ROUTE_DUPLICATE_EPSILON_KM = Math.max(
+  0.00001,
+  Number(process.env.RIDE_ROUTE_DUPLICATE_EPSILON_KM || 0.001)
+)
 const ENABLE_BEFORE_START_PARTIAL_CHARGE =
   String(process.env.FEATURE_BEFORE_START_PARTIAL_CHARGE || 'true').toLowerCase() !==
   'false'
@@ -236,21 +251,37 @@ const clearWorkerLock = async (rideId) => {
 
 
 //Helper Function
+const parseGpsCoordinate = value => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
 function toLngLat (input) {
   if (!input) throw new Error('Location required')
 
   // Case A: GeoJSON { type:'Point', coordinates:[lng,lat] }
   if (Array.isArray(input.coordinates) && input.coordinates.length === 2) {
-    const [lng, lat] = input.coordinates
-    if (typeof lng === 'number' && typeof lat === 'number') return [lng, lat]
+    const lng = parseGpsCoordinate(input.coordinates[0])
+    const lat = parseGpsCoordinate(input.coordinates[1])
+    if (lng !== null && lat !== null && lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90) {
+      return [lng, lat]
+    }
   }
 
   // Case B: plain { longitude, latitude }
   if (
-    typeof input.longitude === 'number' &&
-    typeof input.latitude === 'number'
+    input.longitude !== undefined &&
+    input.latitude !== undefined
   ) {
-    return [input.longitude, input.latitude]
+    const lng = parseGpsCoordinate(input.longitude)
+    const lat = parseGpsCoordinate(input.latitude)
+    if (lng !== null && lat !== null && lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90) {
+      return [lng, lat]
+    }
   }
 
   throw new Error(
@@ -1025,6 +1056,9 @@ const createRide = async rideData => {
       dropoffLocation: { type: 'Point', coordinates: dropoffLngLat },
       fare: finalFare,
       fareAtBooking: finalFare,
+      // Immutable booking estimate. distanceInKm is retained for legacy
+      // clients and may be replaced by the finalized trip distance later.
+      estimatedDistanceInKm: Math.round(distance * 100) / 100,
       distanceInKm: Math.round(distance * 100) / 100, // Round to 2 decimal places
       estimatedDuration: estimatedDuration || null, // Store estimated duration
       rideType: rideData.rideType || 'normal',
@@ -1260,6 +1294,7 @@ const calculateIntercityAllowance = ({
 const calculateIntercityFareBreakdown = ({
   pickupLocation,
   dropoffLocation,
+  distanceKm: suppliedDistanceKm,
   durationMinutes = 0,
   vehicleType = 'cercaZip',
   tripMode = 'one_way',
@@ -1274,7 +1309,10 @@ const calculateIntercityFareBreakdown = ({
   const config = getIntercityPricingConfig(settings)
   const [pickupLng, pickupLat] = pickupLocation.coordinates
   const [dropoffLng, dropoffLat] = dropoffLocation.coordinates
-  const distanceKm = calculateHaversineDistance(pickupLat, pickupLng, dropoffLat, dropoffLng)
+  const straightLineDistanceKm = calculateHaversineDistance(pickupLat, pickupLng, dropoffLat, dropoffLng)
+  const distanceKm = Number.isFinite(Number(suppliedDistanceKm)) && Number(suppliedDistanceKm) > 0
+    ? Number(suppliedDistanceKm)
+    : straightLineDistanceKm
   const perKmRate = getIntercityPerKmRate(vehicleType, settings)
   const baseFare = roundMoney(config.baseFare)
   const vehicleService = settings?.vehicleServices?.[vehicleType]
@@ -1371,35 +1409,115 @@ const getIntercityEligibleDrivers = async ({
   }).slice(0, batchSize)
 }
 
-const calculateRouteDistanceInKm = routePoints => {
-  if (!Array.isArray(routePoints) || routePoints.length < 2) {
-    return 0
+const getRoutePointCoordinates = point => {
+  try {
+    return toLngLat(point)
+  } catch {
+    return null
   }
+}
 
-  let totalDistance = 0
-  for (let i = 1; i < routePoints.length; i++) {
-    const prev = routePoints[i - 1]
-    const next = routePoints[i]
-    if (
-      !prev?.coordinates ||
-      !next?.coordinates ||
-      prev.coordinates.length < 2 ||
-      next.coordinates.length < 2
-    ) {
+const routePointTimeMs = point => {
+  if (!point?.recordedAt) return null
+  const time = new Date(point.recordedAt).getTime()
+  return Number.isFinite(time) ? time : null
+}
+
+const isRealisticRouteSegment = (previous, next, distanceKm) => {
+  if (distanceKm <= ROUTE_DUPLICATE_EPSILON_KM) return false
+  if (distanceKm > ROUTE_MAX_SEGMENT_KM) return false
+
+  const previousTime = routePointTimeMs(previous)
+  const nextTime = routePointTimeMs(next)
+  if (previousTime === null || nextTime === null) return true
+
+  const elapsedMs = nextTime - previousTime
+  // Route points must be consumed in their recorded order. A non-positive
+  // timestamp is treated as an invalid GPS sample rather than a route jump.
+  if (elapsedMs <= 0) return false
+
+  const speedAllowanceKm =
+    ROUTE_MAX_SPEED_KMH * (elapsedMs / (60 * 60 * 1000)) + 0.25
+  return distanceKm <= Math.min(ROUTE_MAX_SEGMENT_KM, Math.max(0.5, speedAllowanceKm))
+}
+
+/**
+ * Return only usable, chronological GPS points. This is intentionally a
+ * sequential reducer: it removes duplicates and impossible jumps without
+ * smoothing away a valid U-turn or a customer-requested road diversion.
+ */
+const getValidatedRoutePoints = (routePoints, options = {}) => {
+  if (!Array.isArray(routePoints)) return []
+
+  const startAt = options.startAt ? new Date(options.startAt).getTime() : null
+  const endAt = options.endAt ? new Date(options.endAt).getTime() : null
+  const hasStart = Number.isFinite(startAt)
+  const hasEnd = Number.isFinite(endAt)
+  const accepted = []
+
+  for (const point of routePoints) {
+    const coordinates = getRoutePointCoordinates(point)
+    if (!coordinates) continue
+
+    const pointTime = routePointTimeMs(point)
+    // A point without a timestamp cannot be safely assigned to the trip
+    // window, so never use it for actual trip distance.
+    if (hasStart && pointTime === null) continue
+    if (hasStart && pointTime < startAt) continue
+    if (hasEnd && pointTime > endAt) continue
+
+    const normalized = {
+      ...point,
+      coordinates,
+      ...(pointTime !== null ? { recordedAt: new Date(pointTime) } : {})
+    }
+    const previous = accepted[accepted.length - 1]
+    if (!previous) {
+      accepted.push(normalized)
       continue
     }
 
-    const [prevLng, prevLat] = prev.coordinates
-    const [nextLng, nextLat] = next.coordinates
+    const distanceKm = calculateHaversineDistance(
+      previous.coordinates[1],
+      previous.coordinates[0],
+      coordinates[1],
+      coordinates[0]
+    )
+    if (isRealisticRouteSegment(previous, normalized, distanceKm)) {
+      accepted.push(normalized)
+    }
+  }
+
+  return accepted
+}
+
+const calculateRouteDistanceInKm = (routePoints, options = {}) => {
+  const points = getValidatedRoutePoints(routePoints, options)
+  if (points.length < 2) return 0
+
+  let totalDistance = 0
+  for (let i = 1; i < points.length; i++) {
     totalDistance += calculateHaversineDistance(
-      prevLat,
-      prevLng,
-      nextLat,
-      nextLng
+      points[i - 1].coordinates[1],
+      points[i - 1].coordinates[0],
+      points[i].coordinates[1],
+      points[i].coordinates[0]
     )
   }
 
   return Math.round(totalDistance * 100) / 100
+}
+
+const calculateActualTripDistance = ride => {
+  const startAt = ride?.actualStartTime || ride?.startOtpVerifiedAt
+  const endAt = ride?.actualEndTime || new Date()
+  const points = getValidatedRoutePoints(ride?.routePoints || [], { startAt, endAt })
+  const distanceKm = calculateRouteDistanceInKm(ride?.routePoints || [], { startAt, endAt })
+  return {
+    distanceKm: distanceKm > 0 ? distanceKm : null,
+    gpsPointCount: points.length,
+    source: distanceKm > 0 ? 'gps_route' : 'estimated_fallback'
+  }
 }
 
 const getCoordsFromGeoPoint = pt => {
@@ -1577,6 +1695,34 @@ const appendRideRoutePoint = async (rideId, location) => {
     }
 
     const [lng, lat] = coordinates
+    const recordedAt = new Date()
+    const existingRide = await Ride.findById(rideId).select('routePoints actualStartTime').lean()
+    if (!existingRide) throw new Error('Ride not found')
+
+    const validExistingPoints = getValidatedRoutePoints(existingRide.routePoints || [])
+    const previous = validExistingPoints[validExistingPoints.length - 1]
+    if (previous) {
+      const distanceKm = calculateHaversineDistance(
+        previous.coordinates[1],
+        previous.coordinates[0],
+        lat,
+        lng
+      )
+      const isTripBoundaryDuplicate =
+        existingRide.actualStartTime &&
+        routePointTimeMs(previous) !== null &&
+        routePointTimeMs(previous) < new Date(existingRide.actualStartTime).getTime()
+      if (distanceKm <= ROUTE_DUPLICATE_EPSILON_KM && !isTripBoundaryDuplicate) {
+        return existingRide
+      }
+      if (
+        distanceKm > ROUTE_DUPLICATE_EPSILON_KM &&
+        !isRealisticRouteSegment(previous, { coordinates, recordedAt }, distanceKm)
+      ) {
+        throw new Error('Unrealistic GPS jump ignored')
+      }
+    }
+
     return Ride.findByIdAndUpdate(
       rideId,
       {
@@ -1586,7 +1732,7 @@ const appendRideRoutePoint = async (rideId, location) => {
               {
                 type: 'Point',
                 coordinates: [lng, lat],
-                recordedAt: new Date()
+                recordedAt
               }
             ],
             $slice: -BEFORE_START_ROUTE_POINTS_MAX
@@ -1896,6 +2042,7 @@ const startRide = async rideId => {
 }
 
 const completeRide = async (rideId, fare, options = {}) => {
+  let completionClaimed = false
   try {
     // Log fare information
     logger.info(
@@ -1904,7 +2051,35 @@ const completeRide = async (rideId, fare, options = {}) => {
 
     // Get current ride to compare fare
     const Ride = require('../Models/Driver/ride.model')
-    const currentRide = await Ride.findById(rideId)
+    // Claim completion atomically. A repeated stop-OTP/socket event must not
+    // run fare, wallet, settlement, or invoice side effects twice.
+    const completionClaimedAt = new Date()
+    const currentRide = await Ride.findOneAndUpdate(
+      {
+        _id: rideId,
+        status: { $in: ['in_progress', 'accepted', 'arrived', 'upcoming'] },
+        completionInProgress: { $ne: true }
+      },
+      {
+        $set: {
+          completionInProgress: true,
+          completionClaimedAt
+        }
+      },
+      { new: true }
+    )
+    if (!currentRide) {
+      const existingRide = await Ride.findById(rideId)
+      if (!existingRide) throw new Error('Ride not found')
+      if (existingRide.status === 'completed') {
+        existingRide._alreadyCompleted = true
+        return existingRide
+      }
+      const err = new Error('Ride completion is already in progress')
+      err.code = 'RIDE_COMPLETION_IN_PROGRESS'
+      throw err
+    }
+    completionClaimed = true
     if (currentRide) {
       logger.info(
         `[Fare Tracking] Current ride fare before completion: ₹${currentRide.fare || 'not set'}`
@@ -1929,8 +2104,12 @@ const completeRide = async (rideId, fare, options = {}) => {
     )
 
     // Recalculate fare with actual duration and actual route distance
+    // The client fare is informational only. Financial state must fall back
+    // to the server-side booking quote if pricing recalculation is unavailable.
     let recalculatedFare =
-      fare != null && Number.isFinite(Number(fare)) ? Number(fare) : Number(currentRide?.fare) || 0
+      Number(currentRide?.fareAtBooking) > 0
+        ? Number(currentRide.fareAtBooking)
+        : Number(currentRide?.fare) || 0
     let fareBreakdown = null
     let oldFare = currentRide?.fare || fare || 0
     const agreedAtBookingForComplete =
@@ -1938,15 +2117,47 @@ const completeRide = async (rideId, fare, options = {}) => {
         ? Number(currentRide.fareAtBooking)
         : Number(currentRide?.fare || oldFare || 0)
 
-    const actualDistanceFromRoute = calculateRouteDistanceInKm(
-      currentRide?.routePoints || []
-    )
+    // Capture the driver's last known position at completion. It is accepted
+    // only when it passes the same GPS validation as socket route points.
+    const driverIdForFinalPoint = currentRide.driver?._id || currentRide.driver
+    if (driverIdForFinalPoint) {
+      try {
+        const driverAtCompletion = await Driver.findById(driverIdForFinalPoint)
+          .select('location')
+          .lean()
+        if (driverAtCompletion?.location?.coordinates?.length === 2) {
+          await appendRideRoutePoint(rideId, driverAtCompletion.location)
+        }
+      } catch (routeError) {
+        logger.warn(
+          `completeRide: final GPS point rejected for ride ${rideId}: ${routeError.message}`
+        )
+      }
+    }
+
+    const routeSnapshot = await Ride.findById(rideId)
+      .select('routePoints actualStartTime startOtpVerifiedAt')
+      .lean()
+    const actualDistanceMeasurement = calculateActualTripDistance({
+      routePoints: routeSnapshot?.routePoints || currentRide?.routePoints || [],
+      actualStartTime: routeSnapshot?.actualStartTime || currentRide?.actualStartTime,
+      startOtpVerifiedAt: routeSnapshot?.startOtpVerifiedAt || currentRide?.startOtpVerifiedAt,
+      // The final point is appended immediately after endTime is created; use
+      // the current server time so that a few milliseconds of processing do
+      // not discard that point.
+      actualEndTime: new Date()
+    })
+    const estimatedDistanceInKm =
+      Number(currentRide.estimatedDistanceInKm) > 0
+        ? Number(currentRide.estimatedDistanceInKm)
+        : Number(currentRide.distanceInKm) > 0
+          ? Number(currentRide.distanceInKm)
+          : 0
     let measuredDistanceInKm =
-      currentRide?.actualDistanceInKm > 0
-        ? currentRide.actualDistanceInKm
-        : actualDistanceFromRoute > 0
-        ? actualDistanceFromRoute
-        : currentRide.distanceInKm || 0
+      actualDistanceMeasurement.distanceKm || estimatedDistanceInKm || 0
+    const distanceSource = actualDistanceMeasurement.distanceKm > 0
+      ? 'gps_route'
+      : 'estimated_fallback'
 
     if (!measuredDistanceInKm || measuredDistanceInKm <= 0) {
       const p = currentRide?.pickupLocation?.coordinates
@@ -1959,7 +2170,7 @@ const completeRide = async (rideId, fare, options = {}) => {
           d[0]
         )
         logger.info(
-          `[Fare Tracking] measuredDistance was 0; using haversine pickup→drop ${measuredDistanceInKm}km for rideId ${rideId}`
+          `[Fare Tracking] no estimate/GPS was available; using haversine pickup→drop ${measuredDistanceInKm}km for rideId ${rideId}`
         )
       }
     }
@@ -1967,8 +2178,9 @@ const completeRide = async (rideId, fare, options = {}) => {
     await Ride.findByIdAndUpdate(rideId, {
       actualDistanceInKm: measuredDistanceInKm,
       distanceInKm: measuredDistanceInKm,
-      estimatedDistanceInKm:
-        currentRide.estimatedDistanceInKm || currentRide.distanceInKm || measuredDistanceInKm
+      estimatedDistanceInKm: estimatedDistanceInKm || measuredDistanceInKm,
+      actualDistanceSource: distanceSource,
+      actualDistanceGpsPoints: actualDistanceMeasurement.gpsPointCount
     })
 
     if (options?.forceFareMode === 'full_fare_to_destination') {
@@ -2046,7 +2258,9 @@ const completeRide = async (rideId, fare, options = {}) => {
       status: 'completed',
       fare: recalculatedFare,
       actualEndTime: endTime,
-      actualDuration: actualDuration
+      actualDuration: actualDuration,
+      completionInProgress: false,
+      completionClaimedAt: null
     }
     if (options?.completionSource) {
       updateData.completionSource = options.completionSource
@@ -2210,6 +2424,18 @@ const completeRide = async (rideId, fare, options = {}) => {
 
     return ride
   } catch (error) {
+    if (completionClaimed) {
+      try {
+        await Ride.findOneAndUpdate(
+          { _id: rideId, status: { $ne: 'completed' } },
+          { $set: { completionInProgress: false, completionClaimedAt: null } }
+        )
+      } catch (releaseError) {
+        logger.error(
+          `completeRide: failed to release completion claim for ride ${rideId}: ${releaseError.message}`
+        )
+      }
+    }
     throw new Error(`Error completing ride: ${error.message}`)
   }
 }
@@ -4296,6 +4522,11 @@ const updateRideStartTime = async rideId => {
     const policy = getPickupWaitPolicyFromSettings(settings || {})
     const existing = await Ride.findById(rideId)
     if (!existing) throw new Error('Ride not found')
+    // Repeated rideStarted/OTP events must not move the billable start time
+    // forward and silently exclude the first part of the trip.
+    if (existing.actualStartTime) {
+      return Ride.findById(rideId).populate('driver rider')
+    }
 
     const end = new Date()
     const pickupWaitSnapshot = buildPickupWaitSnapshot(
@@ -4316,6 +4547,18 @@ const updateRideStartTime = async rideId => {
 
     if (ride.driver) {
       await Driver.findByIdAndUpdate(ride.driver._id, { isBusy: true })
+      // Seed the billable route at the server-side OTP timestamp. Pre-pickup
+      // route points remain available for cancellation analytics but cannot
+      // leak into actual trip distance.
+      if (ride.driver.location?.coordinates?.length === 2) {
+        try {
+          await appendRideRoutePoint(rideId, ride.driver.location)
+        } catch (routeError) {
+          logger.warn(
+            `updateRideStartTime: failed to seed trip route point for ride ${rideId}: ${routeError.message}`
+          )
+        }
+      }
     }
 
     return ride
@@ -4353,6 +4596,7 @@ const recalculateRideFare = async (rideId) => {
       const intercityBreakdown = calculateIntercityFareBreakdown({
         pickupLocation: ride.pickupLocation,
         dropoffLocation: ride.dropoffLocation,
+        distanceKm: actualDistance,
         durationMinutes: actualDuration,
         vehicleType,
         tripMode: ride.tripMode || 'one_way',
@@ -4367,7 +4611,7 @@ const recalculateRideFare = async (rideId) => {
       return {
         baseFare: intercityBreakdown.baseFare,
         distanceFare: intercityBreakdown.distanceFare,
-        timeFare: 0,
+        timeFare: intercityBreakdown.timeFare || 0,
         subtotal: intercityBreakdown.finalFare,
         fareAfterMinimum: intercityBreakdown.finalFare,
         discount: 0,
@@ -4375,7 +4619,11 @@ const recalculateRideFare = async (rideId) => {
         finalFare,
         tollCharges: intercityBreakdown.tollCharges,
         parkingCharges: intercityBreakdown.parkingCharges,
-        driverAllowance: intercityBreakdown.driverAllowance
+        driverAllowance: intercityBreakdown.driverAllowance,
+        distanceTierBreakdown: intercityBreakdown.distanceTierBreakdown || [],
+        timeBandId: intercityBreakdown.timeBandId,
+        timeMultiplier: intercityBreakdown.timeMultiplier,
+        pricingComputedAt: intercityBreakdown.pricingComputedAt
       }
     }
 
@@ -4434,7 +4682,12 @@ const recalculateRideFare = async (rideId) => {
 
     // Get actual duration (should be calculated by updateRideEndTime or persisted before this call)
     let actualDuration = ride.actualDuration !== undefined ? ride.actualDuration : 0
-    const distance = ride.distanceInKm || 0
+    const distance =
+      Number(ride.actualDistanceInKm) > 0
+        ? Number(ride.actualDistanceInKm)
+        : Number(ride.distanceInKm) > 0
+          ? Number(ride.distanceInKm)
+          : Number(ride.estimatedDistanceInKm) || 0
 
     // Enhanced logging to verify actualDuration is available
     logger.info(
@@ -4454,8 +4707,12 @@ const recalculateRideFare = async (rideId) => {
     }
 
     // Get original fare estimate from ride (before recalculation)
-    const originalFare = ride.fare || 0
+    const originalFare =
+      ride.fareAtBooking != null && Number(ride.fareAtBooking) > 0
+        ? Number(ride.fareAtBooking)
+        : Number(ride.fare) || 0
     const originalEstimatedDuration = ride.estimatedDuration || 0
+    const originalEstimatedDistance = Number(ride.estimatedDistanceInKm) || 0
 
     // Calculate fare breakdown with actual duration (or fallback calculated duration)
     const fareBreakdown = calculateFareWithTime(
@@ -4516,9 +4773,16 @@ const recalculateRideFare = async (rideId) => {
       }
     }
 
-    // Cap fare at original estimate if actual duration is shorter than estimated
-    // This ensures users don't pay more than they were quoted upfront
-    if (originalEstimatedDuration > 0 && actualDuration < originalEstimatedDuration && finalFare > originalFare) {
+    // Preserve the existing customer protection for a shorter trip, but do not
+    // erase a real route increase merely because elapsed time was shorter.
+    const routeDidNotIncrease =
+      originalEstimatedDistance <= 0 || distance <= originalEstimatedDistance + 0.1
+    if (
+      originalEstimatedDuration > 0 &&
+      actualDuration < originalEstimatedDuration &&
+      routeDidNotIncrease &&
+      finalFare > originalFare
+    ) {
       logger.info(
         `[Fare Recalculation] Actual duration (${actualDuration}min) shorter than estimated (${originalEstimatedDuration}min). Capping fare at original estimate: ₹${originalFare}`
       )
@@ -5632,6 +5896,9 @@ module.exports = {
   getPricingSubstantiveThresholds,
   evaluateSubstantiveInstantTrip,
   calculateHaversineDistance,
+  calculateRouteDistanceInKm,
+  getValidatedRoutePoints,
+  calculateActualTripDistance,
   createRide,
   assignDriverToRide,
   assignStackedDriverToRide,
