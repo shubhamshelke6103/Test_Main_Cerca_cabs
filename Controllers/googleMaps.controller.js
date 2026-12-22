@@ -5,6 +5,9 @@ const logger = require('../utils/logger');
 const GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY || 'AIzaSyDQq0QpnwQKzDR99ObP1frWj_uRTQ54pbo';
 const AUTocomplete_API_URL = 'https://maps.googleapis.com/maps/api/place/autocomplete/json';
 const PLACE_DETAILS_API_URL = 'https://maps.googleapis.com/maps/api/place/details/json';
+const GEOCODE_API_URL = 'https://maps.googleapis.com/maps/api/geocode/json';
+const DEFAULT_SEARCH_RADIUS_METERS = 50000;
+const MAX_SEARCH_RADIUS_METERS = 50000;
 
 /**
  * Helper function to make HTTPS GET requests
@@ -55,7 +58,7 @@ const httpsGet = (url) => {
  */
 const getPlacePredictions = async (req, res) => {
   try {
-    const { query, lat, lng, radius = 10000 } = req.query; // Reduced from 50000 to 10000 (10km)
+    const { query, lat, lng, radius = DEFAULT_SEARCH_RADIUS_METERS } = req.query;
 
     // Validate required parameters
     if (!query || query.trim().length === 0) {
@@ -85,8 +88,13 @@ const getPlacePredictions = async (req, res) => {
         });
       }
       
-      // Use stricter radius - max 10km, ensure it doesn't exceed 10km
-      const searchRadius = Math.min(parseInt(radius) || 10000, 10000); // Max 10km
+      const parsedRadius = parseInt(radius, 10);
+      const searchRadius = Math.min(
+        Number.isFinite(parsedRadius) && parsedRadius > 0
+          ? parsedRadius
+          : DEFAULT_SEARCH_RADIUS_METERS,
+        MAX_SEARCH_RADIUS_METERS
+      );
       url += `&location=${latitude},${longitude}&radius=${searchRadius}`;
     }
     
@@ -193,8 +201,63 @@ const getPlaceDetails = async (req, res) => {
   }
 };
 
+/**
+ * Geocode an address or landmark when autocomplete returns no results
+ * GET /api/google-maps/geocode?address=...
+ */
+const geocodeAddress = async (req, res) => {
+  try {
+    const { address } = req.query;
+
+    if (!address || String(address).trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Address parameter is required',
+        error: 'VALIDATION_ERROR'
+      });
+    }
+
+    const url = `${GEOCODE_API_URL}?address=${encodeURIComponent(String(address).trim())}&components=country:IN&key=${GOOGLE_MAPS_API_KEY}`;
+    logger.info(`Geocoding address query: ${address}`);
+
+    const data = await httpsGet(url);
+
+    if (data.status !== 'OK' && data.status !== 'ZERO_RESULTS') {
+      logger.error(`Google Geocoding API error: ${data.status} - ${data.error_message || 'Unknown error'}`);
+      return res.status(500).json({
+        success: false,
+        message: `Google Geocoding API error: ${data.status}`,
+        error: data.error_message || 'GOOGLE_API_ERROR',
+        data: { results: [] }
+      });
+    }
+
+    const results = (data.results || []).slice(0, 5).map((result) => ({
+      place_id: result.place_id,
+      formatted_address: result.formatted_address,
+      name: result.address_components?.[0]?.long_name || result.formatted_address,
+      geometry: result.geometry,
+      types: result.types || []
+    }));
+
+    res.status(200).json({
+      success: true,
+      data: { results }
+    });
+  } catch (error) {
+    logger.error('Error geocoding address:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to geocode address',
+      error: error.message || 'INTERNAL_SERVER_ERROR',
+      data: { results: [] }
+    });
+  }
+};
+
 module.exports = {
   getPlacePredictions,
-  getPlaceDetails
+  getPlaceDetails,
+  geocodeAddress
 };
 

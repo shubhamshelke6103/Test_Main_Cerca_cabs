@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getPlacePredictions, getPlaceDetails } = require('../Controllers/googleMaps.controller');
+const { getPlacePredictions, getPlaceDetails, geocodeAddress } = require('../Controllers/googleMaps.controller');
 
 /**
  * GET /api/google-maps/places/autocomplete
@@ -15,6 +15,13 @@ router.get('/places/autocomplete', getPlacePredictions);
  * Returns place details by place_id
  */
 router.get('/places/details', getPlaceDetails);
+
+/**
+ * GET /api/google-maps/geocode
+ * Query params: address (required)
+ * Fallback lookup for landmarks and addresses missing from autocomplete
+ */
+router.get('/geocode', geocodeAddress);
 
 module.exports = router;
 

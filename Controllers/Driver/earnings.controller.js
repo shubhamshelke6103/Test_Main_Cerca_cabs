@@ -8,6 +8,83 @@ const {
   verifyAndSettleDriverDues,
 } = require('../../utils/driverCashSettlement.service');
 
+const roundMoney = (value) => Math.round(Number(value) * 100) / 100;
+
+const positiveNumber = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+/**
+ * Surface existing GPS/fare fields for driver earnings UI.
+ * Does not change commission or payout math.
+ */
+const buildRideDistanceEarnings = (ride) => {
+  if (!ride || typeof ride !== 'object') {
+    return {
+      actualDistanceInKm: null,
+      estimatedDistanceInKm: null,
+      tripDistanceInKm: null,
+      actualDistanceSource: null,
+      usedEstimatedDistance: true,
+      perKmRate: null,
+      distanceFare: null,
+      bookingDistanceFare: null,
+      distanceFareAdjustment: null,
+    };
+  }
+
+  const actualDistanceInKm = positiveNumber(ride.actualDistanceInKm);
+  const estimatedDistanceInKm =
+    positiveNumber(ride.estimatedDistanceInKm) ||
+    positiveNumber(ride.distanceInKm);
+  const usedEstimatedDistance = actualDistanceInKm == null;
+  const tripDistanceInKm = actualDistanceInKm || estimatedDistanceInKm;
+  const fareBreakdown = ride.fareBreakdown || {};
+  const distanceFare =
+    fareBreakdown.distanceFare != null && Number.isFinite(Number(fareBreakdown.distanceFare))
+      ? roundMoney(fareBreakdown.distanceFare)
+      : null;
+
+  const tiers = Array.isArray(fareBreakdown.distanceTierBreakdown)
+    ? fareBreakdown.distanceTierBreakdown
+    : [];
+  let perKmRate = null;
+  if (tiers.length === 1 && positiveNumber(tiers[0].ratePerKm)) {
+    perKmRate = roundMoney(tiers[0].ratePerKm);
+  } else if (distanceFare != null && tripDistanceInKm) {
+    perKmRate = roundMoney(distanceFare / tripDistanceInKm);
+  }
+
+  let bookingDistanceFare = null;
+  if (perKmRate != null && estimatedDistanceInKm) {
+    bookingDistanceFare = roundMoney(estimatedDistanceInKm * perKmRate);
+  } else if (
+    fareBreakdown.rawDistanceFare != null &&
+    Number.isFinite(Number(fareBreakdown.rawDistanceFare)) &&
+    usedEstimatedDistance
+  ) {
+    bookingDistanceFare = roundMoney(fareBreakdown.rawDistanceFare);
+  }
+
+  const distanceFareAdjustment =
+    distanceFare != null && bookingDistanceFare != null
+      ? roundMoney(distanceFare - bookingDistanceFare)
+      : null;
+
+  return {
+    actualDistanceInKm,
+    estimatedDistanceInKm,
+    tripDistanceInKm,
+    actualDistanceSource: ride.actualDistanceSource || (usedEstimatedDistance ? 'estimated_fallback' : null),
+    usedEstimatedDistance,
+    perKmRate,
+    distanceFare,
+    bookingDistanceFare,
+    distanceFareAdjustment,
+  };
+};
+
 /**
  * @desc    Get driver earnings dashboard
  * @route   GET /api/drivers/:driverId/earnings
@@ -103,7 +180,10 @@ const getDriverEarnings = async (req, res) => {
     const ledgerAllTime = await fetchDriverNetSettlement(driverId);
     // Get earnings after reconciliation so dashboard fields share a balance.
     const earnings = await AdminEarnings.find(dateFilter)
-      .populate('rideId', 'fare tips discount distanceInKm pickupAddress dropoffAddress paymentMethod paymentStatus')
+      .populate(
+        'rideId',
+        'fare tips discount distanceInKm estimatedDistanceInKm actualDistanceInKm actualDistanceSource pickupAddress dropoffAddress paymentMethod paymentStatus fareBreakdown'
+      )
       .populate('riderId', 'fullName')
       .sort(sortObj);
     
@@ -197,7 +277,9 @@ const getDriverEarnings = async (req, res) => {
       .map(getRideIdString)
       .filter(Boolean);
     const rides = rideIds.length > 0 
-      ? await Ride.find({ _id: { $in: rideIds } }).select('tips')
+      ? await Ride.find({ _id: { $in: rideIds } }).select(
+          'tips fareBreakdown distanceInKm estimatedDistanceInKm actualDistanceInKm actualDistanceSource'
+        )
       : [];
     const totalTips = rides.reduce((sum, ride) => sum + (ride.tips || 0), 0);
     
@@ -443,13 +525,18 @@ const getDriverEarnings = async (req, res) => {
         }
       }
       
+      const rideDoc =
+        ride ||
+        (earning.rideId && typeof earning.rideId === 'object' ? earning.rideId : null);
+      const distanceFields = buildRideDistanceEarnings(rideDoc);
+
       return {
         rideId: rideIdString,
         date: earning.rideDate,
         grossFare: earning.grossFare,
         driverEarning: earning.driverEarning,
         platformFee: earning.platformFee,
-        tips: ride?.tips || 0,
+        tips: ride?.tips || rideDoc?.tips || 0,
         paymentStatus: earning.paymentStatus || 'pending',
         paymentMethod: earning.rideId?.paymentMethod || null,
         settlementType: earning.settlementType || 'completed',
@@ -461,6 +548,7 @@ const getDriverEarnings = async (req, res) => {
         } : null,
         pickupAddress: earning.rideId?.pickupAddress,
         dropoffAddress: earning.rideId?.dropoffAddress,
+        ...distanceFields,
       };
     });
     
