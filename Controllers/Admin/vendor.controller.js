@@ -87,6 +87,30 @@ const normalizeAdminVendorFilter = (value) => {
   return ADMIN_VENDOR_FILTER_VALUES.includes(normalized) ? normalized : null;
 };
 
+const queueVendorApprovalEmail = (vendor) => {
+  if (!vendor?.email) return;
+
+  setImmediate(async () => {
+    try {
+      await queueExternalAlertEmail({
+        channel: "email",
+        to: vendor.email,
+        subject: "Vendor account approved",
+        message: `Hi ${vendor.ownerName || vendor.businessName || "Vendor"}, your vendor account has been approved by Cerca admin.`,
+        metadata: {
+          purpose: "vendor_account_approved",
+          vendorId: vendor._id,
+          actor: "ADMIN",
+        },
+      });
+    } catch (emailError) {
+      logger.error(
+        `Vendor approval email queue error for ${vendor.email}: ${emailError.message}`
+      );
+    }
+  });
+};
+
 const getVendorDisplayStatus = (vendor) => {
   if (!vendor) return "PENDING";
   if (vendor.vendorReviewStatus === "REJECTED") return "REJECTED";
