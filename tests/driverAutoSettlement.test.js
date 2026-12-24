@@ -21,7 +21,7 @@ process.env.RAZORPAY_SECRET = 'settlement-fixture-secret';
 const orders = new Map(), payments = new Map(), refunds = new Map();
 let orderCount = 0;
 const mockGateway = {
-  orders: { create: async data => { const o = { ...data, id: 'order_' + (++orderCount) }; orders.set(o.id, o); return o; }, fetchPayments: async id => ({ items: [...payments.values()].filter(p => p.order_id === id) }) },
+  orders: { create: async data => { const o = { ...data, id: 'order_' + (++orderCount) }; orders.set(o.id, o); return o; }, all: async ({ receipt }) => ({ items: [...orders.values()].filter(o => o.receipt === receipt) }), fetchPayments: async id => ({ items: [...payments.values()].filter(p => p.order_id === id) }) },
   payments: { fetch: async id => { if (!payments.has(id)) throw Error('Unknown mock payment'); return payments.get(id); }, fetchMultipleRefund: async id => ({ items: [...refunds.values()].filter(r => r.payment_id === id) }) },
   refunds: { fetch: async id => refunds.get(id) },
 };
@@ -163,6 +163,35 @@ test('concurrent order creation sends one gateway mutation', async () => {
   const results = await Promise.allSettled(Array.from({ length: 6 }, () => cash.createDriverDuesOrder({ driverId: d, amount: 100, idempotencyKey: 'retry-key' })));
   assert.ok(results.some(r => r.status === 'fulfilled'));
   assert.equal(orderCount - count, 1);
+});
+test('definitive gateway rejection is retryable with the same key and keeps one ledger row', async () => {
+  const d = await driver(); await earning(d, 'CASH', 100);
+  const originalCreate = mockGateway.orders.create;
+  mockGateway.orders.create = async () => {
+    const error = new Error('Invalid API credentials');
+    error.statusCode = 401;
+    error.error = { code: 'BAD_REQUEST_ERROR', description: 'Invalid API credentials' };
+    throw error;
+  };
+  try {
+    await assert.rejects(cash.createDriverDuesOrder({ driverId: d, amount: 100, idempotencyKey: 'gateway-retry' }), { code: 'GATEWAY_ORDER_REJECTED' });
+  } finally {
+    mockGateway.orders.create = originalCreate;
+  }
+  assert.equal(await Settlement.countDocuments({ driverId: d, settlementType: 'RAZORPAY_PAYMENT' }), 1);
+  assert.equal(await Settlement.countDocuments({ driverId: d, paymentStatus: 'FAILED', reconciliationRequired: false }), 1);
+  const order = await cash.createDriverDuesOrder({ driverId: d, amount: 100, idempotencyKey: 'gateway-retry' });
+  assert.match(order.orderId, /^order_/);
+  assert.equal(await Settlement.countDocuments({ driverId: d, settlementType: 'RAZORPAY_PAYMENT' }), 1);
+  assert.equal(await Settlement.countDocuments({ driverId: d, paymentStatus: 'PENDING' }), 1);
+});
+test('legacy reconciliation-only order retries safely after receipt lookup proves no gateway order exists', async () => {
+  const d = await driver(); await earning(d, 'CASH', 100);
+  await Settlement.create({ driverId: d, settlementNumber: 'legacy-' + d, idempotencyKey: 'order:' + d + ':legacy-retry', settlementType: 'RAZORPAY_PAYMENT', paymentMethod: 'RAZORPAY', paymentStatus: 'PROCESSING', amountPaise: 10000, reconciliationRequired: true, failureReason: 'Gateway order creation requires reconciliation' });
+  const order = await cash.createDriverDuesOrder({ driverId: d, amount: 100, idempotencyKey: 'legacy-retry' });
+  assert.match(order.orderId, /^order_/);
+  assert.equal(await Settlement.countDocuments({ driverId: d, settlementType: 'RAZORPAY_PAYMENT' }), 1);
+  assert.equal(await Settlement.countDocuments({ driverId: d, paymentStatus: 'PENDING' }), 1);
 });
 test('admin collection racing gateway capture preserves excess liability', async () => {
   const d = await driver(); await earning(d, 'CASH', 100);

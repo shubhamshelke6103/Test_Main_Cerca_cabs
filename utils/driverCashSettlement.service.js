@@ -2,6 +2,7 @@
 const Razorpay = require('razorpay');
 const Settlement = require('../Models/Driver/driverSettlement.model');
 const svc = require('./driverAutoSettlement.service');
+const logger = require('./logger');
 const { paise, paymentPaise, calculateDriverSettlementBalance } = require('./driverSettlementMath');
 function getRazorpayConfig() { return { key: process.env.RAZORPAY_ID, secret: process.env.RAZORPAY_SECRET }; }
 function getRazorpayInstance() {
@@ -20,6 +21,64 @@ function verifySignature(body, signature, secret) {
 function checkout(r) {
   return { settlementId: r._id, orderId: r.razorpayOrderId, amount: r.amountPaise / 100, amountInPaise: r.amountPaise, currency: 'INR', key: getRazorpayConfig().key, receipt: String(r._id), earningId: r.targetEarningId || null, targetEarningIds: r.targetEarningId ? [String(r.targetEarningId)] : [] };
 }
+function gatewayFailureDetails(error) {
+  return {
+    statusCode: Number(error?.statusCode || error?.status || error?.response?.statusCode || error?.response?.status) || null,
+    code: error?.error?.code || error?.code || null,
+    description: String(error?.error?.description || error?.description || error?.message || 'Unknown gateway error').slice(0, 500),
+  };
+}
+function isDefinitiveGatewayRejection(error) {
+  const statusCode = gatewayFailureDetails(error).statusCode;
+  // These statuses can still represent a request whose outcome is unknown.
+  return statusCode >= 400 && statusCode < 500 && ![408, 409, 429].includes(statusCode);
+}
+function isMatchingGatewayOrder(order, record) {
+  if (!order || order.amount !== record.amountPaise || String(order.currency || '').toUpperCase() !== 'INR') return false;
+  return String(order.receipt || '') === String(record._id) || String(order.notes?.settlementId || '') === String(record._id);
+}
+async function findExistingGatewayOrder(instance, record) {
+  if (!instance?.orders?.all) return null;
+  const response = await instance.orders.all({ receipt: String(record._id), count: 10 });
+  return (response?.items || []).find(order => isMatchingGatewayOrder(order, record)) || null;
+}
+async function persistGatewayOrder(driverId, record, order) {
+  await svc.withDriverTransaction(driverId, async ({ session }) => {
+    const current = await Settlement.findById(record._id).session(session);
+    if (!current) svc.fail('Settlement order not found', 'ORDER_NOT_FOUND', 404);
+    if (current.razorpayOrderId && current.razorpayOrderId !== order.id) svc.fail('Multiple gateway orders require reconciliation', 'ORDER_RECONCILIATION_REQUIRED', 503);
+    if (!current.razorpayOrderId && !['PROCESSING', 'PENDING'].includes(current.paymentStatus)) svc.fail('Settlement is no longer payable', 'ORDER_RECONCILIATION_REQUIRED', 503);
+    await Settlement.updateOne({ _id: current._id, paymentStatus: { $in: ['PROCESSING', 'PENDING'] } }, { $set: { razorpayOrderId: order.id, paymentStatus: 'PENDING', reconciliationRequired: false, failureReason: null } }, { session });
+  });
+  record.razorpayOrderId = order.id;
+  record.paymentStatus = 'PENDING';
+  record.reconciliationRequired = false;
+  record.failureReason = null;
+  return record;
+}
+async function markGatewayOrderFailed(driverId, record, details, prefix = 'Razorpay rejected order') {
+  const reason = `${prefix}${details.code ? ` (${details.code})` : ''}: ${details.description}`.slice(0, 1000);
+  return svc.withDriverTransaction(driverId, async ({ session }) => {
+    const update = await Settlement.updateOne({ _id: record._id, paymentStatus: 'PROCESSING', razorpayOrderId: { $exists: false } }, { $set: { paymentStatus: 'FAILED', reconciliationRequired: false, failureReason: reason, settledAt: null } }, { session });
+    return update.modifiedCount === 1;
+  });
+}
+async function recoverGatewayOrder(instance, driverId, record) {
+  if (!instance?.orders?.all) return { order: null, lookupSucceeded: false };
+  let existingOrder = null;
+  try {
+    existingOrder = await findExistingGatewayOrder(instance, record);
+  } catch (lookupError) {
+    logger.error('driver_dues.gateway_order_lookup_failed', { driverId: String(driverId), settlementId: String(record._id), lookupError: gatewayFailureDetails(lookupError) });
+    return { order: null, lookupSucceeded: false };
+  }
+  if (!existingOrder) {
+    logger.warn('driver_dues.gateway_order_not_found_after_lookup', { driverId: String(driverId), settlementId: String(record._id) });
+    return { order: null, lookupSucceeded: true };
+  }
+  logger.warn('driver_dues.gateway_order_recovered', { driverId: String(driverId), settlementId: String(record._id), orderId: existingOrder.id });
+  return { order: await persistGatewayOrder(driverId, record, existingOrder), lookupSucceeded: true };
+}
 async function createDriverDuesOrder({ driverId, amount, earningId, idempotencyKey }) {
   const instance = gateway();
   // Commit automatic adjustment even when no manual payment is subsequently needed.
@@ -32,10 +91,18 @@ async function createDriverDuesOrder({ driverId, amount, earningId, idempotencyK
     if (!ctx.config.enabled || !ctx.config.onlinePaymentEnabled) svc.fail('Online settlement disabled', 'SETTLEMENT_DISABLED');
     if (svc.reviewRequired(state)) svc.fail('Driver balance requires review', 'RECONCILIATION_REQUIRED');
     const previous = key ? await Settlement.findOne({ idempotencyKey: key }).session(ctx.session) : null;
+    if (previous && previous.paymentStatus === 'FAILED' && !previous.razorpayOrderId && !previous.reconciliationRequired) {
+      if ((requested != null && requested !== previous.amountPaise) || String(earningId || '') !== String(previous.targetEarningId || '')) svc.fail('An order with a different amount or target exists', 'ORDER_PENDING');
+      previous.paymentStatus = 'PROCESSING';
+      previous.failureReason = null;
+      previous.settledAt = null;
+      await previous.save({ session: ctx.session });
+      return { record: previous, created: true };
+    }
     const active = previous || await Settlement.findOne({ driverId, settlementType: 'RAZORPAY_PAYMENT', paymentStatus: { $in: ['PENDING', 'PROCESSING'] } }).session(ctx.session);
     if (active) {
       if ((requested != null && requested !== active.amountPaise) || String(earningId || '') !== String(active.targetEarningId || '')) svc.fail('An order with a different amount or target exists', 'ORDER_PENDING');
-      if (!active.razorpayOrderId) svc.fail('Order awaiting reconciliation', 'ORDER_RECONCILIATION_REQUIRED', 503);
+      if (!active.razorpayOrderId) return { record: active, created: false, reconcile: true };
       return { record: active, created: false };
     }
     const dues = state.rows.filter(e => !earningId || String(e._id) === String(earningId)).reduce((n, e) => n + e.settlement.duesPaise, 0);
@@ -47,19 +114,38 @@ async function createDriverDuesOrder({ driverId, amount, earningId, idempotencyK
     const record = await svc.recordSettlementTransaction({ driverId, settlementType: 'RAZORPAY_PAYMENT', paymentMethod: 'RAZORPAY', paymentStatus: 'PROCESSING', settledAt: null, amountPaise: value, targetEarningId: earningId, ...(key ? { idempotencyKey: key } : {}) }, state.rows, ctx.session, calculateDriverSettlementBalance(state.rows));
     return { record, created: true };
   });
-  if (!result.created) return checkout(result.record);
+  if (!result.created) {
+    if (!result.reconcile) return checkout(result.record);
+    const recovered = await recoverGatewayOrder(instance, driverId, result.record);
+    if (recovered.order) return checkout(recovered.order);
+    // The old implementation stored this exact generic reason for both gateway
+    // rejections and timeouts. Only retry that legacy shape after a successful
+    // receipt lookup proved that Razorpay has no matching order.
+    if (key && recovered.lookupSucceeded && result.record.failureReason === 'Gateway order creation requires reconciliation') {
+      const markedFailed = await markGatewayOrderFailed(driverId, result.record, { code: 'LEGACY_RECEIPT_NOT_FOUND', description: 'No Razorpay order exists for the settlement receipt' }, 'Gateway order was not found after reconciliation');
+      if (!markedFailed) svc.fail('Settlement changed during gateway reconciliation', 'ORDER_RECONCILIATION_REQUIRED', 503);
+      return createDriverDuesOrder({ driverId, amount, earningId, idempotencyKey });
+    }
+    svc.fail('Order awaiting reconciliation', 'ORDER_RECONCILIATION_REQUIRED', 503);
+  }
   const r = result.record;
   try {
     const order = await instance.orders.create({ amount: r.amountPaise, currency: 'INR', receipt: String(r._id), notes: { type: 'DRIVER_DUES_SETTLEMENT', driverId: String(driverId), settlementId: String(r._id) } });
     if (order.amount !== r.amountPaise || order.currency !== 'INR') throw new Error('Gateway order mismatch');
-    await svc.withDriverTransaction(driverId, async ({ session }) => {
-      await Settlement.updateOne({ _id: r._id, paymentStatus: 'PROCESSING' }, { $set: { razorpayOrderId: order.id, paymentStatus: 'PENDING' } }, { session });
-    });
-    r.razorpayOrderId = order.id;
-    return checkout(r);
+    return checkout(await persistGatewayOrder(driverId, r, order));
   } catch (error) {
-    // A timeout may mean Razorpay accepted the order. Never blindly retry creation.
-    await Settlement.updateOne({ _id: r._id }, { $set: { reconciliationRequired: true, failureReason: 'Gateway order creation requires reconciliation' } });
+    // A timeout or a post-create database error may mean Razorpay accepted the order.
+    // Resolve the receipt before deciding whether another create call is safe.
+    const recovered = await recoverGatewayOrder(instance, driverId, r);
+    if (recovered.order) return checkout(recovered.order);
+    const details = gatewayFailureDetails(error);
+    logger.error('driver_dues.gateway_order_create_failed', { driverId: String(driverId), settlementId: String(r._id), amountPaise: r.amountPaise, ...details });
+    if (isDefinitiveGatewayRejection(error)) {
+      const markedFailed = await markGatewayOrderFailed(driverId, r, details);
+      if (!markedFailed) svc.fail('Settlement changed during gateway rejection handling', 'ORDER_RECONCILIATION_REQUIRED', 503);
+      svc.fail(`Razorpay rejected the order: ${details.description}`, 'GATEWAY_ORDER_REJECTED', 502);
+    }
+    await Settlement.updateOne({ _id: r._id, paymentStatus: 'PROCESSING' }, { $set: { reconciliationRequired: true, failureReason: `Gateway order creation requires reconciliation: ${details.description}`.slice(0, 1000) } });
     svc.fail('Order creation requires reconciliation; retry with the same key', 'ORDER_RECONCILIATION_REQUIRED', 503);
   }
 }
