@@ -342,6 +342,17 @@ test('legacy invalid split repair caps the fee without creating negative earning
   const repaired = await Earning.findById(e._id);
   assert.equal(repaired.platformFee, 2); assert.equal(repaired.driverEarning, 0);
 });
+test('driver earnings reconciliation repairs a legacy negative share once without duplicate transactions', async () => {
+  const d = await driver(); const e = await earning(d, 'WALLET', 100);
+  await Earning.collection.updateOne({ _id: e._id }, { $set: { driverEarning: -5 } });
+  const first = await svc.processAutomaticAdjustment(d);
+  assert.equal(first.availableForPayout, 100);
+  assert.equal((await Earning.findById(e._id)).driverEarning, 100);
+  const transactions = await Settlement.countDocuments({ driverId: d });
+  const second = await svc.processAutomaticAdjustment(d);
+  assert.equal(second.availableForPayout, 100);
+  assert.equal(await Settlement.countDocuments({ driverId: d }), transactions);
+});
 test('standalone MongoDB is rejected rather than falling back to non-atomic updates', async () => {
   const original = mongoose.connection.db.admin;
   mongoose.connection.db.admin = () => ({ command: async () => ({ logicalSessionTimeoutMinutes: 30 }) });

@@ -7,6 +7,8 @@ const Settlement = require('../Models/Driver/driverSettlement.model');
 const Settings = require('../Models/Admin/settings.modal');
 const AppError = require('./errors/AppError');
 const { paise, paymentPaise, allocateSettlementFIFO, calculateDriverSettlementBalance } = require('./driverSettlementMath');
+const logger = require('./logger');
+const { normalizeEarningFinancials, applyEarningFinancialPatch } = require('./driverEarningsFinancials');
 
 const fail = (message, code, status = 409) => { throw new AppError(message, status, { code }); };
 const defaults = { enabled: true, autoAdjustmentEnabled: true, onlinePaymentEnabled: true, partialPaymentAllowed: true, minimumPaymentAmount: 1, reminderThreshold: 500, outstandingLimit: 1000, gracePeriodDays: 3, reminderIntervalHours: 24, restrictNewRidesOnOverdue: false };
@@ -33,7 +35,7 @@ async function withDriverTransaction(driverId, fn) {
   }, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, readPreference: 'primary' });
 }
 
-function sourceAmounts(e) {
+function sourceAmounts(e, normalized = normalizeEarningFinancials(e)) {
   const ride = e.rideId;
   const method = String(e.paymentMethodSnapshot || ride?.paymentMethod || '').toUpperCase();
   const cancellation = e.settlementType && e.settlementType !== 'completed';
@@ -43,13 +45,33 @@ function sourceAmounts(e) {
   const valid = terminal && paid;
   const cash = method === 'CASH';
   const online = ['RAZORPAY', 'WALLET', 'HYBRID', 'ONLINE'].includes(method);
-  const credit = valid && online && e.driverPayoutEligible === true ? paise(e.driverEarning || 0) + paise(ride?.tips || 0) : 0;
-  const due = valid && cash ? paise(e.platformFee || 0) : 0;
-  return { credit, due, cash, valid, fingerprint: createHash('sha256').update(JSON.stringify([credit, due, method, e.grossFare, ride?.fare, e.paymentStatus, e.riderFundsStatus])).digest('hex') };
+  const sourceValid = valid && normalized.issues.length === 0;
+  if (normalized.issues.length > 0) {
+    logger.warn('settlement.invalid_financial_source', {
+      earningId: String(e?._id || ''),
+      rideId: String(ride?._id || e?.rideId || ''),
+      fields: normalized.issues,
+      values: {
+        grossFare: e?.grossFare,
+        platformFee: e?.platformFee,
+        driverEarning: e?.driverEarning,
+        tips: ride?.tips,
+        cashReceivable: e?.cashPlatformReceivable?.amount,
+      },
+    });
+  }
+  const credit = sourceValid && online && e.driverPayoutEligible === true
+    ? paise(normalized.values.driverEarning, 'AdminEarnings.driverEarning', { earningId: String(e?._id || '') }) +
+      paise(normalized.values.tips, 'Ride.tips', { rideId: String(ride?._id || e?.rideId || '') })
+    : 0;
+  const due = sourceValid && cash
+    ? paise(normalized.values.platformFee, 'AdminEarnings.platformFee', { earningId: String(e?._id || '') })
+    : 0;
+  return { credit, due, cash, valid: sourceValid, financialIssues: normalized.issues, fingerprint: createHash('sha256').update(JSON.stringify([credit, due, method, e.grossFare, ride?.fare, e.paymentStatus, e.riderFundsStatus, normalized.issues])).digest('hex') };
 }
 
 async function saveRow(row, session) {
-  await Earning.updateOne({ _id: row._id }, { $set: { settlement: row.settlement, settlementDirty: false, ...(row.cashPlatformReceivable ? { cashPlatformReceivable: row.cashPlatformReceivable } : {}) } }, { session });
+  await Earning.updateOne({ _id: row._id }, { $set: { settlement: row.settlement, settlementDirty: false, ...(row.cashPlatformReceivable ? { cashPlatformReceivable: row.cashPlatformReceivable } : {}), ...(row._financialPatch || {}) } }, { session });
 }
 
 function syncCash(row) {
@@ -102,15 +124,49 @@ async function loadAndReconcile(driverId, session) {
   const payouts = await Payout.find({ driver: driverId, status: { $in: ['PENDING', 'PROCESSING', 'COMPLETED'] } }).session(session);
   const legacy = payouts.filter(p => p.allocationVersion !== 1);
   for (const row of rows) {
+    const normalized = normalizeEarningFinancials(row);
+    if (normalized.repaired) {
+      applyEarningFinancialPatch(row, normalized);
+      row._financialPatch = { ...normalized.patch };
+      logger.warn('settlement.repaired_historical_financial_source', {
+        earningId: String(row._id),
+        rideId: String(row.rideId?._id || row.rideId || ''),
+        fields: Object.keys(normalized.patch),
+      });
+    }
+    if (normalized.issues.length > 0) {
+      row.settlement = { ...row.settlement, reviewReason: row.settlement?.reviewReason || `FINANCIAL_DATA_REQUIRES_REVIEW:${normalized.issues.join(',')}` };
+    }
     if ((!row.settlementType || row.settlementType === 'completed') && row.rideId &&
         Math.abs(Number(row.rideId.fare) - Number(row.grossFare)) > 0.005) {
       row.settlement = { ...row.settlement, reviewReason: 'FINAL_FARE_CHANGED_REQUIRES_REVIEW' };
     }
-    const src = sourceAmounts(row);
+    const src = sourceAmounts(row, normalized);
+    // Older completed cash rides predate cashPlatformReceivable. The fee is
+    // the recorded company receivable, so reconstruct only this deterministic
+    // compatibility field; never invent a value when the fee itself is bad.
+    if (src.valid && src.cash && !row.cashPlatformReceivable?.status) {
+      row.cashPlatformReceivable = {
+        ...(row.cashPlatformReceivable || {}),
+        amount: src.due / 100,
+        status: 'outstanding',
+        collectedAt: null,
+        collectedBy: null,
+        notes: 'reconstructed by driver settlement compatibility path',
+      };
+      row._financialPatch = { ...(row._financialPatch || {}), cashPlatformReceivable: row.cashPlatformReceivable };
+      logger.warn('settlement.reconstructed_missing_cash_receivable', {
+        earningId: String(row._id),
+        rideId: String(row.rideId?._id || row.rideId || ''),
+        amount: src.due / 100,
+      });
+    }
     if (row.settlement?.version !== 1) {
       const receivable = row.cashPlatformReceivable;
       // Preserve collected, waived and previously netted historical dues exactly.
-    const due = src.valid && src.cash && receivable?.status === 'outstanding' ? paise(receivable.amount || 0) : 0;
+      const due = src.valid && src.cash && !['settled', 'waived', 'netted_in_payout'].includes(receivable?.status)
+        ? paise(receivable?.amount ?? src.due / 100, 'cashPlatformReceivable.amount', { earningId: String(row._id) })
+        : 0;
       row.settlement = { version: 1, recognized: src.valid, creditedPaise: src.credit, availablePaise: src.credit, adjustedPaise: 0, reservedPaise: 0, paidPaise: 0, originalDuesPaise: src.due, duesPaise: due, recoveryReviewPaise: 0, sourceFingerprint: src.fingerprint, reviewReason: row.settlement?.reviewReason };
       if (legacy.some(p => p.relatedEarnings.some(id => String(id) === String(row._id)))) {
         row.settlement.reviewReason = 'LEGACY_PAYOUT_ALLOCATION_REQUIRED';
@@ -123,7 +179,9 @@ async function loadAndReconcile(driverId, session) {
     const src = sourceAmounts(row);
     if (!s.recognized && src.valid) {
       s.originalDuesPaise = src.due;
-      s.duesPaise = src.cash && row.cashPlatformReceivable?.status === 'outstanding' ? paise(row.cashPlatformReceivable.amount) : 0;
+      s.duesPaise = src.cash && src.valid && !['settled', 'waived', 'netted_in_payout'].includes(row.cashPlatformReceivable?.status)
+        ? paise(row.cashPlatformReceivable?.amount ?? src.due / 100, 'cashPlatformReceivable.amount', { earningId: String(row._id) })
+        : 0;
       s.recognized = true;
     }
     if (s.sourceFingerprint !== src.fingerprint && !s.reviewReason?.startsWith('LEGACY')) {
@@ -155,7 +213,12 @@ async function loadAndReconcile(driverId, session) {
       s.creditedPaise = src.credit;
       s.sourceFingerprint = src.fingerprint;
       syncCash(row);
-      await recordSettlementTransaction({ driverId, settlementType: 'REVERSAL', amountPaise: delta, notes: 'Source reconciliation; any recovery requires review', reconciliationRequired: !!s.recoveryReviewPaise || !!s.reviewReason }, rows, session, before);
+      // A source fingerprint can change because a row was quarantined for an
+      // invalid field even when no money was previously recognized. Do not
+      // create a zero-value audit transaction on every retry.
+      if (delta > 0) {
+        await recordSettlementTransaction({ driverId, settlementType: 'REVERSAL', amountPaise: delta, notes: 'Source reconciliation; any recovery requires review', reconciliationRequired: !!s.recoveryReviewPaise || !!s.reviewReason }, rows, session, before);
+      }
     }
     await saveRow(row, session);
   }
@@ -205,8 +268,8 @@ function summaryFromState(state, config, settings) {
     availableOnlineEarnings: b.availableOnlineEarningsPaise / 100,
     netSettlementBalance: (b.availableOnlineEarningsPaise - b.outstandingDuesPaise) / 100,
     reconciliationRequired: needsReview, legacyPayouts: state.legacyPayouts,
-    canPayDues: config.enabled && config.onlinePaymentEnabled && !needsReview && b.outstandingDuesPaise >= paise(config.minimumPaymentAmount),
-    canRequestPayout: config.enabled && !needsReview && b.payoutableAmountPaise >= paise(settings?.payoutConfigurations?.minPayoutThreshold ?? 500),
+    canPayDues: config.enabled && config.onlinePaymentEnabled && !needsReview && b.outstandingDuesPaise >= paise(config.minimumPaymentAmount, 'driverSettlementConfigurations.minimumPaymentAmount'),
+    canRequestPayout: config.enabled && !needsReview && b.payoutableAmountPaise >= paise(settings?.payoutConfigurations?.minPayoutThreshold ?? 500, 'payoutConfigurations.minPayoutThreshold'),
   };
 }
 
@@ -252,13 +315,13 @@ async function collectManual({ driverId, amount, earningId, processedBy, notes, 
     const key = `manual:${driverId}:${idempotencyKey}`;
     const existing = await Settlement.findOne({ idempotencyKey: key }).session(context.session);
     if (existing) {
-      if ((amount != null && paymentPaise(amount) !== existing.amountPaise) || String(existing.targetEarningId || '') !== String(earningId || '')) fail('Idempotency key reused with different request', 'IDEMPOTENCY_CONFLICT');
+      if ((amount != null && paymentPaise(amount, 'manual collection amount', { driverId: String(driverId) }) !== existing.amountPaise) || String(existing.targetEarningId || '') !== String(earningId || '')) fail('Idempotency key reused with different request', 'IDEMPOTENCY_CONFLICT');
       return existing;
     }
     const state = await prepare(driverId, context);
     if (!context.config.enabled || reviewRequired(state)) fail('Settlement requires review or is disabled', 'RECONCILIATION_REQUIRED');
     const dues = state.rows.filter(e => !earningId || String(e._id) === String(earningId)).reduce((n, e) => n + e.settlement.duesPaise, 0);
-    const value = amount == null ? dues : paymentPaise(amount);
+    const value = amount == null ? dues : paymentPaise(amount, 'manual collection amount', { driverId: String(driverId), earningId: String(earningId || '') });
     if (!value || value > dues) fail('Collection exceeds outstanding dues', 'AMOUNT_EXCEEDS_DUES', 400);
     const record = await collectInTransaction({ driverId, amountPaise: value, earningId, processedBy, notes }, state, context);
     record.idempotencyKey = key;
@@ -269,7 +332,7 @@ async function collectManual({ driverId, amount, earningId, processedBy, notes, 
 }
 
 async function reservePayout({ driverId, amount, bankAccount, notes, idempotencyKey }) {
-  const value = paymentPaise(amount);
+  const value = paymentPaise(amount, 'payout amount', { driverId: String(driverId) });
   if (!bankAccount || ['accountNumber', 'ifscCode', 'accountHolderName', 'bankName'].some(field => typeof bankAccount[field] !== 'string' || !bankAccount[field].trim())) fail('Bank account details are required', 'BANK_ACCOUNT_REQUIRED', 400);
   if (idempotencyKey && (typeof idempotencyKey !== 'string' || idempotencyKey.length > 120)) fail('Invalid idempotency key', 'INVALID_IDEMPOTENCY_KEY', 400);
   await processAutomaticAdjustment(driverId);
@@ -278,15 +341,15 @@ async function reservePayout({ driverId, amount, bankAccount, notes, idempotency
     if (key) {
       const previous = await Payout.findOne({ idempotencyKey: key }).session(context.session);
       if (previous) {
-        if (paise(previous.amount) !== value || ['accountNumber', 'ifscCode', 'accountHolderName', 'bankName'].some(field => previous.bankAccount[field] !== bankAccount?.[field])) fail('Idempotency request differs', 'IDEMPOTENCY_CONFLICT');
+        if (paise(previous.amount, 'stored payout amount', { payoutId: String(previous._id) }) !== value || ['accountNumber', 'ifscCode', 'accountHolderName', 'bankName'].some(field => previous.bankAccount[field] !== bankAccount?.[field])) fail('Idempotency request differs', 'IDEMPOTENCY_CONFLICT');
         return previous;
       }
     }
     const state = await prepare(driverId, context);
     const summary = summaryFromState(state, context.config, context.settings);
     if (summary.reconciliationRequired || !context.config.enabled) fail('Payout requires reconciliation', 'RECONCILIATION_REQUIRED');
-    if (value < paise(context.settings?.payoutConfigurations?.minPayoutThreshold ?? 500)) fail('Amount below payout minimum', 'PAYOUT_BELOW_MINIMUM', 400);
-    if (value > paise(summary.availableForPayout)) fail('Insufficient payout balance', 'INSUFFICIENT_BALANCE', 400);
+    if (value < paise(context.settings?.payoutConfigurations?.minPayoutThreshold ?? 500, 'payoutConfigurations.minPayoutThreshold')) fail('Amount below payout minimum', 'PAYOUT_BELOW_MINIMUM', 400);
+    if (value > paise(summary.availableForPayout, 'settlement summary availableForPayout', { driverId: String(driverId) })) fail('Insufficient payout balance', 'INSUFFICIENT_BALANCE', 400);
     if (await Payout.exists({ driver: driverId, status: { $in: ['PENDING', 'PROCESSING'] } }).session(context.session)) fail('A payout is already pending', 'PAYOUT_PENDING');
     const allocations = allocateSettlementFIFO(state.rows, value, 'availablePaise').allocations;
     for (const a of allocations) {

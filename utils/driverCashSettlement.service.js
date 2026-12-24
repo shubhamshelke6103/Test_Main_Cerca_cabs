@@ -25,7 +25,7 @@ async function createDriverDuesOrder({ driverId, amount, earningId, idempotencyK
   // Commit automatic adjustment even when no manual payment is subsequently needed.
   await svc.processAutomaticAdjustment(driverId);
   if (idempotencyKey && (typeof idempotencyKey !== 'string' || idempotencyKey.length > 120)) svc.fail('Invalid idempotency key', 'INVALID_IDEMPOTENCY_KEY', 400);
-  const requested = amount == null ? null : paymentPaise(amount);
+  const requested = amount == null ? null : paymentPaise(amount, 'driver dues payment amount', { driverId: String(driverId) });
   const key = idempotencyKey ? 'order:' + driverId + ':' + idempotencyKey : null;
   const result = await svc.withDriverTransaction(driverId, async ctx => {
     const state = await svc.prepare(driverId, ctx);
@@ -42,7 +42,7 @@ async function createDriverDuesOrder({ driverId, amount, earningId, idempotencyK
     const value = requested ?? dues;
     if (!dues) svc.fail('No outstanding company dues', 'NO_OUTSTANDING_DUES', 400);
     if (value > dues) svc.fail('Amount exceeds dues', 'AMOUNT_EXCEEDS_DUES', 400);
-    if (value < paise(ctx.config.minimumPaymentAmount)) svc.fail('Amount below minimum', 'AMOUNT_BELOW_MINIMUM', 400);
+    if (value < paise(ctx.config.minimumPaymentAmount, 'driverSettlementConfigurations.minimumPaymentAmount', { driverId: String(driverId) })) svc.fail('Amount below minimum', 'AMOUNT_BELOW_MINIMUM', 400);
     if (!ctx.config.partialPaymentAllowed && value !== dues) svc.fail('Partial payment disabled', 'PARTIAL_PAYMENT_DISABLED', 400);
     const record = await svc.recordSettlementTransaction({ driverId, settlementType: 'RAZORPAY_PAYMENT', paymentMethod: 'RAZORPAY', paymentStatus: 'PROCESSING', settledAt: null, amountPaise: value, targetEarningId: earningId, ...(key ? { idempotencyKey: key } : {}) }, state.rows, ctx.session, calculateDriverSettlementBalance(state.rows));
     return { record, created: true };

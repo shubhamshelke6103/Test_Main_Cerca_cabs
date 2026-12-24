@@ -1,16 +1,17 @@
 const AppError = require('./errors/AppError');
 
-function paise(value) {
-  if (typeof value !== 'number' && typeof value !== 'string') throw new AppError('Invalid amount', 400, { code: 'INVALID_AMOUNT' });
+function paise(value, field = 'amount', context = {}) {
+  if (typeof value !== 'number' && typeof value !== 'string') throw new AppError('Invalid amount', 400, { code: 'INVALID_AMOUNT', details: { field, value, ...context } });
+  if (typeof value === 'string' && value.trim() === '') throw new AppError('Invalid amount', 400, { code: 'INVALID_AMOUNT', details: { field, value, ...context } });
   const n = Number(value);
   const result = Math.round(n * 100);
-  if (!Number.isFinite(n) || n < 0 || !Number.isSafeInteger(result)) throw new AppError('Invalid amount', 400, { code: 'INVALID_AMOUNT' });
+  if (!Number.isFinite(n) || n < 0 || !Number.isSafeInteger(result)) throw new AppError('Invalid amount', 400, { code: 'INVALID_AMOUNT', details: { field, value, ...context } });
   return result;
 }
 
-function paymentPaise(value) {
-  const n = paise(value);
-  if (n <= 0 || Math.abs(Number(value) * 100 - n) > 0.000001) throw new AppError('Use a positive amount with at most two decimals', 400, { code: 'INVALID_AMOUNT' });
+function paymentPaise(value, field = 'payment amount', context = {}) {
+  const n = paise(value, field, context);
+  if (n <= 0 || Math.abs(Number(value) * 100 - n) > 0.000001) throw new AppError('Use a positive amount with at most two decimals', 400, { code: 'INVALID_AMOUNT', details: { field, value, ...context } });
   return n;
 }
 

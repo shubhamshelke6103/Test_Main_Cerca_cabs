@@ -10,6 +10,7 @@ require('dotenv').config()
 const { connectDB } = require('../db')
 const AdminEarnings = require('../Models/Admin/adminEarnings.model')
 const Ride = require('../Models/Driver/ride.model')
+const { normalizeEarningFinancials } = require('../utils/driverEarningsFinancials')
 
 async function run () {
   await connectDB()
@@ -24,7 +25,12 @@ async function run () {
     if (ride.paymentStatus !== 'completed') continue
     if (e.cashPlatformReceivable?.status) continue
 
-    const amount = Math.round((e.platformFee || 0) * 100) / 100
+    const financials = normalizeEarningFinancials({ ...e.toObject(), rideId: ride })
+    if (financials.issues.length || financials.values.platformFee == null) {
+      console.warn(`backfillCashPlatformReceivable: skipped ${e._id}; invalid financial fields: ${financials.issues.join(', ') || 'platformFee:missing'}`)
+      continue
+    }
+    const amount = financials.values.platformFee
     await AdminEarnings.updateOne(
       { _id: e._id },
       {

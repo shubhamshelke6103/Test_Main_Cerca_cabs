@@ -65,16 +65,16 @@ async function syncAdminEarningsAfterRidePaid (rideId) {
       await service.prepare(original.driverId, context)
       return earning._id
     }
-    const repair = {}
-    if (earning.driverEarning < 0 || earning.platformFee > earning.grossFare) {
-      repair.platformFee = Math.min(Math.max(0, earning.platformFee), Math.max(0, earning.grossFare))
-      repair.driverEarning = Math.round((earning.grossFare - repair.platformFee) * 100) / 100
-    }
-    const fields = deriveAdminEarningsSettlementFields(ride, repair.platformFee ?? earning.platformFee)
+    const { normalizeEarningFinancials } = require('./driverEarningsFinancials')
+    const logger = require('./logger')
+    const financials = normalizeEarningFinancials(earning)
+    if (financials.repaired) logger.warn('settlement.repaired_historical_financial_source', { earningId: String(earning._id), rideId: String(rideId), fields: Object.keys(financials.patch) })
+    if (financials.issues.length) logger.warn('settlement.financial_source_requires_review', { earningId: String(earning._id), rideId: String(rideId), fields: financials.issues })
+    const fields = deriveAdminEarningsSettlementFields(ride, financials.values.platformFee ?? earning.platformFee)
     const update = { paymentStatus: fields.paymentStatus, riderFundsStatus: fields.riderFundsStatus, driverPayoutEligible: fields.driverPayoutEligible, paymentMethodSnapshot: String(ride.paymentMethod || '').toUpperCase() }
     if (fields.cashPlatformReceivable && !earning.settlement?.recognized && earning.riderFundsStatus !== 'captured' &&
         !['settled', 'waived', 'netted_in_payout'].includes(earning.cashPlatformReceivable?.status)) update.cashPlatformReceivable = fields.cashPlatformReceivable
-    await Earning.updateOne({ _id: earning._id }, { $set: { ...update, ...repair } }, { session: context.session })
+    await Earning.updateOne({ _id: earning._id }, { $set: { ...update, ...financials.patch, ...(financials.issues.length ? { 'settlement.reviewReason': `FINANCIAL_DATA_REQUIRES_REVIEW:${financials.issues.join(',')}` } : {}) } }, { session: context.session })
     await service.prepare(original.driverId, context)
     return earning._id
   })
