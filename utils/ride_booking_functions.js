@@ -1106,6 +1106,8 @@ const createRide = async rideData => {
       const crypto = require('crypto')
       const shareToken = crypto.randomBytes(32).toString('base64url')
       rideDoc.shareToken = shareToken
+      rideDoc.isShared = true
+      rideDoc.shareCreatedAt = new Date()
       // Set expiration to 24 hours from now
       rideDoc.shareTokenExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
       logger.info(
@@ -1128,7 +1130,7 @@ const createRide = async rideData => {
 
     // Log share link for OTHER rides
     if (ride.rideFor === 'OTHER' && ride.shareToken) {
-      const shareLink = `https://api.cercacars.online/api/rides/shared/${ride.shareToken}`
+      const shareLink = `https://api.cercacars.online/shared-ride/${ride.shareToken}`
       logger.info(
         `📤 Share link generated for ride ${ride._id} - ${shareLink} | Passenger: ${ride.passenger.name} | Phone: ${ride.passenger.phone}`
       )
