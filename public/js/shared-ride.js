@@ -96,16 +96,44 @@
             document.getElementById('durationItem').style.display = 'flex';
         }
 
+        if (rideData.rideType === 'rental' && rideData.rentalStatus) {
+            const pkgEl = document.getElementById('rentalPackageItem');
+            const pkgValEl = document.getElementById('rentalPackageValue');
+            if (pkgEl && pkgValEl && rideData.rentalStatus.packageLabel) {
+                pkgValEl.textContent = rideData.rentalStatus.packageLabel;
+                pkgEl.style.display = 'flex';
+            }
+            const elapsedEl = document.getElementById('rentalElapsedItem');
+            const elapsedValEl = document.getElementById('rentalElapsedValue');
+            if (elapsedEl && elapsedValEl && rideData.rentalStatus.startedAt) {
+                elapsedValEl.textContent = `${rideData.rentalStatus.elapsedMinutes || 0} min`;
+                elapsedEl.style.display = 'flex';
+            }
+        }
+
         // Update driver info if available
         if (rideData.driver) {
             document.getElementById('driverCard').style.display = 'block';
             document.getElementById('driverName').textContent = rideData.driver.name || '-';
             document.getElementById('driverRating').textContent = rideData.driver.rating || '-';
             
-            // Driver initials for avatar
+            // Driver photo with initials fallback
             const driverName = rideData.driver.name || 'D';
             const initials = driverName.split(' ').map(n => n[0]).join('').toUpperCase().substring(0, 2);
-            document.getElementById('driverInitials').textContent = initials;
+            const driverInitialsEl = document.getElementById('driverInitials');
+            const driverPhotoEl = document.getElementById('driverPhoto');
+            driverInitialsEl.textContent = initials;
+            if (rideData.driver.profilePic && driverPhotoEl) {
+                driverPhotoEl.src = rideData.driver.profilePic;
+                driverPhotoEl.onload = function() {
+                    driverPhotoEl.style.display = 'block';
+                    driverInitialsEl.style.display = 'none';
+                };
+                driverPhotoEl.onerror = function() {
+                    driverPhotoEl.style.display = 'none';
+                    driverInitialsEl.style.display = 'flex';
+                };
+            }
 
             // Vehicle info
             if (rideData.driver.vehicleInfo) {

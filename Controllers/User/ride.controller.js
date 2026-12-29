@@ -27,8 +27,16 @@ const {
 const Driver = require('../../Models/Driver/driver.model')
 const {
   generateTokenForRide,
-  validateShareToken
+  validateShareToken,
+  buildShareChannelLinks
 } = require('../../utils/shareToken.service')
+const {
+  getRentalConfig,
+  calculateRentalQuote,
+  validateRentalScheduleWindow,
+  doTimeSlotsOverlap,
+  formatPublicRentalCatalog
+} = require('../../utils/rentalPricing')
 const { sanitizeRideData } = require('../../middleware/shareToken.middleware')
 const LiveLocationShare = require('../../Models/Shared/liveLocationShare.model')
 const {
@@ -347,16 +355,33 @@ const createRide = asyncHandler(async (req, res) => {
     }
 
 
+    const incomingRideType = String(rideData.rideType || '').toLowerCase()
+    const incomingBookingType = String(rideData.bookingType || '').toUpperCase()
+    const isRentalRequest =
+      incomingRideType === 'rental' || incomingBookingType === 'RENTAL'
+
     // ============================
     // Validate Location Payload
     // ============================
-    if (
-      !rideData.pickupLocation?.coordinates ||
-      !rideData.dropoffLocation?.coordinates
-    ) {
-      throw new AppError('Pickup and dropoff coordinates are required', 400, {
+    if (!rideData.pickupLocation?.coordinates) {
+      throw new AppError('Pickup coordinates are required', 400, {
         code: 'RIDE_COORDINATES_REQUIRED'
       })
+    }
+    if (!rideData.dropoffLocation?.coordinates) {
+      if (isRentalRequest) {
+        // Hourly rentals may omit dropoff; default internally to pickup for 2dsphere compatibility
+        rideData.dropoffLocation = {
+          type: 'Point',
+          coordinates: [...rideData.pickupLocation.coordinates]
+        }
+        rideData.dropoffAddress =
+          rideData.dropoffAddress || rideData.pickupAddress || 'As directed by rider'
+      } else {
+        throw new AppError('Pickup and dropoff coordinates are required', 400, {
+          code: 'RIDE_COORDINATES_REQUIRED'
+        })
+      }
     }
 
     // ============================
@@ -375,20 +400,23 @@ const createRide = asyncHandler(async (req, res) => {
       )
     }
 
-    const existingActiveRide = await Ride.findOne({
-      rider: riderId,
-      status: { $in: ['requested', 'accepted', 'in_progress'] }
-    })
+    if (!isRentalRequest) {
+      const existingActiveRide = await Ride.findOne({
+        rider: riderId,
+        rideType: { $ne: 'rental' },
+        status: { $in: ['requested', 'accepted', 'in_progress'] }
+      })
 
-    if (existingActiveRide) {
-      throw new AppError(
-        'You already have an active ride. Please cancel it before booking a new one.',
-        409,
-        {
-          code: 'ACTIVE_RIDE_EXISTS',
-          details: { activeRideId: existingActiveRide._id }
-        }
-      )
+      if (existingActiveRide) {
+        throw new AppError(
+          'You already have an active ride. Please cancel it before booking a new one.',
+          409,
+          {
+            code: 'ACTIVE_RIDE_EXISTS',
+            details: { activeRideId: existingActiveRide._id }
+          }
+        )
+      }
     }
 
     const { assertRiderCanBook, BookingBlockedError } = require('../../utils/paymentDispute/bookingGuard.service')
@@ -439,9 +467,14 @@ const createRide = asyncHandler(async (req, res) => {
     // ============================
     // Service Validation
     // ============================
-    const rideType = String(rideData.rideType || 'normal').toLowerCase()
-    const scheduleType = String(rideData.scheduleType || 'now').toLowerCase()
+    const rideType = isRentalRequest
+      ? 'rental'
+      : String(rideData.rideType || 'normal').toLowerCase()
+    const scheduleType = isRentalRequest
+      ? String(rideData.scheduleType || 'scheduled').toLowerCase()
+      : String(rideData.scheduleType || 'now').toLowerCase()
     const isIntercityRide = rideType === 'intercity'
+    const isRentalRide = rideType === 'rental'
 
     const selectedService = normalizeServiceName(
       rideData.service || rideData.vehicleType || ''
@@ -465,10 +498,16 @@ const createRide = asyncHandler(async (req, res) => {
       }
     }
 
-    if (!service && isIntercityRide) {
-      vehicleServiceKey = mapServiceToVehicleService(
-        rideData.vehicleType || 'cercaZip'
+    if (!service && (isIntercityRide || isRentalRide)) {
+      const tierCheck = resolveCanonicalVehicleTier(
+        rideData.vehicleType || rideData.service || 'cercaZip'
       )
+      if (tierCheck === false) {
+        throw new AppError('Invalid vehicle type. Use cercaZip, cercaGlide, or cercaTitan.', 400, {
+          code: 'INVALID_VEHICLE_TYPE'
+        })
+      }
+      vehicleServiceKey = tierCheck || 'cercaZip'
       const vehicleService = settings.vehicleServices?.[vehicleServiceKey]
       if (vehicleService && vehicleService.enabled !== false) {
         service = {
@@ -502,9 +541,10 @@ const createRide = asyncHandler(async (req, res) => {
     // Fare Calculation
     // ============================
     let intercityBreakdown = null
+    let rentalQuote = null
     let fareBreakdownInstant = null
 
-    if (!isIntercityRide) {
+    if (!isIntercityRide && !isRentalRide) {
       const vehicleServiceKeyForFare =
         vehicleServiceKey || mapServiceToVehicleService(selectedService || 'cercaZip')
       const vehicleServiceForFare =
@@ -535,7 +575,194 @@ const createRide = asyncHandler(async (req, res) => {
       ? fareBreakdownInstant.fareAfterMinimum
       : Math.max(service.price + distance * perKmRate, minimumFare)
 
-    if (isIntercityRide) {
+    if (isRentalRide) {
+      const rentalConfig = getRentalConfig(settings)
+      if (!rentalConfig.enabled) {
+        throw new AppError('Hourly rental rides are currently disabled', 400, {
+          code: 'RENTAL_DISABLED'
+        })
+      }
+
+      if (scheduleType === 'now' && !rentalConfig.allowInstantRental) {
+        throw new AppError(
+          `Rental rides must be scheduled at least ${rentalConfig.scheduling.minLeadMinutes} minutes ahead`,
+          400,
+          { code: 'RENTAL_INSTANT_DISABLED' }
+        )
+      }
+
+      const rawScheduledAt =
+        rideData.scheduledAt ||
+        rideData.bookingMeta?.startTime ||
+        rideData.bookingMeta?.scheduledAt ||
+        null
+
+      let slotStartAt = new Date()
+      if (scheduleType === 'scheduled') {
+        const windowCheck = validateRentalScheduleWindow(
+          rawScheduledAt,
+          new Date(),
+          rentalConfig
+        )
+        if (!windowCheck.valid) {
+          throw new AppError(windowCheck.message, 400, {
+            code: windowCheck.code
+          })
+        }
+        slotStartAt = windowCheck.scheduledAt
+      }
+
+      const resolvedTier = resolveCanonicalVehicleTier(
+        vehicleServiceKey || rideData.vehicleType || rideData.service || 'cercaZip'
+      )
+      if (!resolvedTier) {
+        throw new AppError('Invalid vehicle type. Use cercaZip, cercaGlide, or cercaTitan.', 400, {
+          code: 'INVALID_VEHICLE_TYPE'
+        })
+      }
+      vehicleServiceKey = resolvedTier
+
+      const packageCode =
+        rideData.rentalPackageCode ||
+        rideData.packageCode ||
+        rideData.rentalPackage?.code
+      if (!packageCode) {
+        throw new AppError('rentalPackageCode is required for rental bookings', 400, {
+          code: 'RENTAL_PACKAGE_REQUIRED'
+        })
+      }
+
+      try {
+        rentalQuote = calculateRentalQuote({
+          packageCode,
+          vehicleType: resolvedTier,
+          peakMultiplier: rideData.peakMultiplier ?? 1,
+          config: rentalConfig
+        })
+      } catch (quoteErr) {
+        throw new AppError(quoteErr.message, 400, {
+          code: 'INVALID_RENTAL_PACKAGE'
+        })
+      }
+
+      const bufferMs = (rentalConfig.scheduling.slotBufferMinutes || 30) * 60 * 1000
+      const slotEndAt = new Date(
+        slotStartAt.getTime() + rentalQuote.durationMinutes * 60 * 1000
+      )
+      const bufferedStart = new Date(slotStartAt.getTime() - bufferMs)
+      const bufferedEnd = new Date(slotEndAt.getTime() + bufferMs)
+
+      // Database-level slot overlap validation (prevents rider double-booking)
+      const conflictingRentals = await Ride.find({
+        rider: riderId,
+        rideType: 'rental',
+        status: { $in: ['requested', 'accepted', 'upcoming', 'arrived', 'in_progress'] },
+        'rentalMatchState.slotStartAt': { $lt: bufferedEnd },
+        'rentalMatchState.slotEndAt': { $gt: bufferedStart }
+      })
+        .select('_id scheduledAt rentalMatchState.slotStartAt rentalMatchState.slotEndAt status')
+        .lean()
+
+      const hasOverlap = conflictingRentals.some((r) =>
+        doTimeSlotsOverlap(
+          bufferedStart,
+          bufferedEnd,
+          r.rentalMatchState?.slotStartAt,
+          r.rentalMatchState?.slotEndAt
+        )
+      )
+      if (hasOverlap) {
+        throw new AppError(
+          'You already have a rental booked that overlaps with this pickup window.',
+          409,
+          {
+            code: 'RENTAL_SLOT_CONFLICT',
+            details: { conflictingRideId: conflictingRentals[0]._id }
+          }
+        )
+      }
+
+      fare = rentalQuote.baseFare
+      rideData.rideType = 'rental'
+      rideData.bookingType = 'RENTAL'
+      rideData.scheduleType = scheduleType
+      rideData.scheduledAt = slotStartAt
+      rideData.bookingMeta = {
+        ...(rideData.bookingMeta || {}),
+        startTime: slotStartAt,
+        endTime: slotEndAt
+      }
+      rideData.vehicleType = resolvedTier
+      rideData.vehicleService = resolvedTier
+      rideData.service = service.name.toLowerCase()
+      rideData.fare = fare
+      rideData.estimatedDuration = rentalQuote.durationMinutes
+      rideData.estimatedDistanceInKm = rentalQuote.includedKm
+      rideData.distanceInKm = rentalQuote.includedKm
+      rideData.rentalPackage = {
+        code: rentalQuote.packageCode,
+        label: rentalQuote.label,
+        durationHours: rentalQuote.durationHours,
+        durationMinutes: rentalQuote.durationMinutes,
+        includedKm: rentalQuote.includedKm,
+        baseFare: rentalQuote.baseFare,
+        rawBasePrice: rentalQuote.rawBasePrice,
+        peakMultiplier: rentalQuote.peakMultiplier,
+        gracePeriodMinutes: rentalQuote.gracePeriodMinutes,
+        extraKmRate: rentalQuote.overageRates.extraKmRate,
+        extraMinuteRate: rentalQuote.overageRates.extraMinuteRate,
+        cancellationFee: rentalQuote.cancellationFee,
+        baseCommissionPercent: rentalQuote.earningsBreakdown.baseCommissionPercent,
+        overageCommissionPercent: rentalQuote.earningsBreakdown.overageCommissionPercent,
+        passThroughPolicy: {
+          tollsAndStateTaxes: 'direct',
+          parking: 'direct'
+        }
+      }
+      rideData.rentalMatchState = {
+        slotStartAt,
+        slotEndAt,
+        dispatchedAt: null,
+        driverAssignedAt: null,
+        confirmationStatus: 'queued',
+        confirmationDeadlineAt: null,
+        driverConfirmedAt: null,
+        escalationCount: 0,
+        isPriorityRedispatch: false,
+        lastEscalatedAt: null,
+        reminder30SentAt: null,
+        reminder15SentAt: null,
+        currentBatchDriverIds: []
+      }
+      rideData.fareBreakdown = {
+        baseFare: rentalQuote.baseFare,
+        distanceFare: 0,
+        timeFare: 0,
+        subtotal: rentalQuote.baseFare,
+        fareAfterMinimum: rentalQuote.baseFare,
+        discount: 0,
+        finalFare: rentalQuote.baseFare,
+        timeMultiplier: rentalQuote.peakMultiplier,
+        pricingComputedAt: new Date().toISOString(),
+        rentalBilling: {
+          includedKm: rentalQuote.includedKm,
+          includedMinutes: rentalQuote.durationMinutes,
+          gracePeriodMinutes: rentalQuote.gracePeriodMinutes,
+          billableExtraKm: 0,
+          billableExtraMinutes: 0,
+          extraDistanceFare: 0,
+          extraTimeFare: 0,
+          overageTotal: 0,
+          packageFloorApplied: true,
+          baseCommissionPercent: rentalQuote.earningsBreakdown.baseCommissionPercent,
+          overageCommissionPercent: rentalQuote.earningsBreakdown.overageCommissionPercent,
+          passThroughPolicy: {
+            tollsAndStateTaxes: 'direct',
+            parking: 'direct'
+          }
+        }
+      }
+    } else if (isIntercityRide) {
       const intercityConfig = getIntercityPricingConfig(settings)
       if (!intercityConfig.enabled) {
         throw new AppError('Intercity rides are currently disabled', 400, {
@@ -665,12 +892,14 @@ const createRide = asyncHandler(async (req, res) => {
     // ============================
     // Queue Ride For Driver Discovery
     // ============================
-    if (!isIntercityRide || scheduleType === 'now') {
+    if (isRentalRide && scheduleType === 'scheduled') {
+      logger.info(`⏭️ Scheduled rental ride ${ride._id} held in central queue for T-60 min dispatch`)
+    } else if (!isIntercityRide || scheduleType === 'now') {
       logger.info(`📥 Queuing ride ${ride._id} for driver discovery`)
 
       await rideBookingProducer.add('process-ride', {
         rideId: ride._id.toString(),
-        mode: isIntercityRide ? 'intercity-now' : 'standard',
+        mode: isRentalRide ? 'rental' : (isIntercityRide ? 'intercity-now' : 'standard'),
         batchIndex: 0
       })
 
@@ -688,7 +917,8 @@ const createRide = asyncHandler(async (req, res) => {
       otpReceiver: ride.otpReceiver,
       startOtp,
       stopOtp,
-      intercityFare: intercityBreakdown
+      intercityFare: intercityBreakdown,
+      rentalQuote
     })
 })
 
@@ -1473,6 +1703,76 @@ const calculateFare = async (req, res) => {
       estimatedDuration
     } = req.body
 
+    const requestedRideType = String(req.body.rideType || 'normal').toLowerCase()
+    if (requestedRideType === 'rental') {
+      const settings = await Settings.findOne().lean()
+      const rentalConfig = getRentalConfig(settings || {})
+      if (!rentalConfig.enabled) {
+        return res.status(400).json({
+          success: false,
+          message: 'Hourly rental rides are currently disabled'
+        })
+      }
+      const tierKey = resolveCanonicalVehicleTier(
+        vehicleType || req.body.service || 'cercaZip'
+      )
+      if (!tierKey) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid vehicle type. Use cercaZip, cercaGlide, or cercaTitan.'
+        })
+      }
+      const packageCode = req.body.packageCode || req.body.rentalPackageCode
+      if (!packageCode) {
+        return res.status(400).json({
+          success: false,
+          message: 'packageCode (or rentalPackageCode) is required for rental fare quotes'
+        })
+      }
+      try {
+        const quote = calculateRentalQuote({
+          packageCode,
+          vehicleType: tierKey,
+          peakMultiplier: req.body.peakMultiplier ?? 1,
+          config: rentalConfig
+        })
+        return res.status(200).json({
+          success: true,
+          data: {
+            rideType: 'rental',
+            vehicleType: tierKey,
+            vehicleServiceKey: tierKey,
+            distance: quote.includedKm,
+            estimatedDuration: quote.durationMinutes,
+            rentalQuote: quote,
+            fareBreakdown: {
+              baseFare: quote.baseFare,
+              distanceFare: 0,
+              timeFare: 0,
+              subtotal: quote.baseFare,
+              minimumFare: quote.baseFare,
+              fareAfterMinimum: quote.baseFare,
+              promoCode: null,
+              discount: 0,
+              finalFare: quote.baseFare,
+              driverEarnings: quote.earningsBreakdown.driverEarning,
+              platformFees: quote.earningsBreakdown.platformFee,
+              adminEarnings: quote.earningsBreakdown.platformFee,
+              overageRates: quote.overageRates,
+              gracePeriodMinutes: quote.gracePeriodMinutes,
+              cancellationFee: quote.cancellationFee,
+              passThroughFees: quote.passThroughFees
+            }
+          }
+        })
+      } catch (err) {
+        return res.status(400).json({
+          success: false,
+          message: err.message
+        })
+      }
+    }
+
     // Validate required fields
     if (!pickupLocation || !dropoffLocation) {
       return res.status(400).json({
@@ -2079,13 +2379,18 @@ const generateShareLink = async (req, res) => {
 
     logger.info(`Share link generated for ride ${rideId} by user ${userId}`)
 
+    const shareChannels = buildShareChannelLinks(shareUrl, ride)
+
     res.status(200).json({
       success: true,
       data: {
         shareUrl,
         shareToken,
         expiresAt: shareTokenExpiresAt,
-        isShared: true
+        isShared: true,
+        whatsappShareUrl: shareChannels.whatsappShareUrl,
+        smsShareUrl: shareChannels.smsShareUrl,
+        shareMessage: shareChannels.message
       }
     })
   } catch (error) {
@@ -2115,7 +2420,7 @@ const getSharedRide = async (req, res) => {
 
     // Find ride by share token
     const ride = await Ride.findOne({ shareToken })
-      .populate('driver', 'name rating vehicleInfo location')
+      .populate('driver', 'name rating profilePic vehicleInfo location')
       .populate('rider', 'fullName')
 
     if (!ride) {
@@ -2345,6 +2650,31 @@ const createRideLiveLocationShare = async (req, res) => {
       })
     }
 
+    const settings = await Settings.findOne().lean()
+    const rentalConfig = getRentalConfig(settings || {})
+    const maxContacts = rentalConfig.maxTrustedContactsPerRide || 5
+    const activeCount = await LiveLocationShare.countDocuments({
+      owner: userId,
+      ownerModel: 'User',
+      ride: rideId,
+      isActive: true,
+      expiresAt: { $gt: new Date() }
+    })
+    if (activeCount >= maxContacts) {
+      return res.status(400).json({
+        success: false,
+        code: 'MAX_TRUSTED_CONTACTS_REACHED',
+        message: `You can share live trip tracking with up to ${maxContacts} trusted contacts per ride.`
+      })
+    }
+
+    const isRental =
+      String(ride.rideType || '').toLowerCase() === 'rental' ||
+      String(ride.bookingType || '').toUpperCase() === 'RENTAL'
+    const defaultDurationMinutes = isRental
+      ? Math.min(24 * 60, Math.max(180, (Number(ride.rentalPackage?.durationMinutes) || 480) + 180))
+      : 180
+
     const share = await createLiveLocationShare({
       ownerId: userId,
       ownerModel: 'User',
@@ -2354,22 +2684,29 @@ const createRideLiveLocationShare = async (req, res) => {
       recipientEmail,
       recipientType,
       relation,
-      durationMinutes: durationMinutes || 180
+      durationMinutes: durationMinutes || defaultDurationMinutes
     })
 
     const apiUrl =
       process.env.API_URL ||
       req.protocol + '://' + req.get('host')
+    const shareUrl = `${apiUrl}/rides/live-location/shared/${share.shareToken}`
+    const shareChannels = buildShareChannelLinks(shareUrl, ride)
 
     res.status(201).json({
       success: true,
       message: 'Ride live location share created successfully',
       data: {
         shareId: share._id,
-        shareUrl: `${apiUrl}/rides/live-location/shared/${share.shareToken}`,
+        shareUrl,
+        whatsappShareUrl: shareChannels.whatsappShareUrl,
+        smsShareUrl: shareChannels.smsShareUrl,
+        shareMessage: shareChannels.message,
         expiresAt: share.expiresAt,
         recipientName: share.recipientName,
-        recipientType: share.recipientType
+        recipientType: share.recipientType,
+        activeShareCount: activeCount + 1,
+        maxTrustedContacts: maxContacts
       }
     })
   } catch (error) {
@@ -2640,8 +2977,21 @@ const verifyRazorpayDriverCancelSettlement = async (req, res) => {
   }
 }
 
+/**
+ * @desc    Get available hourly rental packages & policies
+ * @route   GET /rides/rental-packages
+ */
+const getRentalPackages = asyncHandler(async (req, res) => {
+  const settings = await Settings.findOne().lean()
+  res.status(200).json({
+    success: true,
+    data: formatPublicRentalCatalog(settings || {})
+  })
+})
+
 module.exports = {
   createRide,
+  getRentalPackages,
   getAllRides,
   getRideById,
   updateRide,

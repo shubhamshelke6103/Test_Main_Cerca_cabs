@@ -2179,7 +2179,7 @@ const rejectAcceptedRide = async (req, res) => {
         const { reason } = req.body || {};
 
         const ride = await Ride.findById(rideId)
-            .select('status driver rider userSocketId driverSocketId')
+            .select('status rideType bookingType driver rider userSocketId driverSocketId')
             .populate('driver rider');
 
         if (!ride) {
@@ -2200,6 +2200,17 @@ const rejectAcceptedRide = async (req, res) => {
             typeof reason === 'string' && reason.trim()
                 ? reason.trim()
                 : 'Driver accidentally accepted the ride';
+
+        // For hourly rentals, escalate & priority re-broadcast instead of cancelling rider's booking
+        if (String(ride.rideType || '').toLowerCase() === 'rental' || String(ride.bookingType || '').toUpperCase() === 'RENTAL') {
+            const { escalateUnconfirmedRental } = require('../../utils/ride_booking_functions.js');
+            const escalatedRide = await escalateUnconfirmedRental(rideId, getSocketIO(), cancellationReason);
+            return res.status(200).json({
+                message: 'Rental booking released and escalated for priority re-dispatch',
+                escalated: true,
+                ride: escalatedRide,
+            });
+        }
 
         const cancelledRide = await cancelRideFromBooking(
             rideId,
@@ -3477,7 +3488,51 @@ const getDriverEarningsFormula = async (req, res) => {
     }
 };
 
+/**
+ * @desc    Driver confirms they are on the way for an assigned scheduled rental
+ * @route   POST /drivers/:driverId/rides/:rideId/confirm-rental
+ */
+const confirmRentalRide = async (req, res) => {
+    try {
+        const { driverId, rideId } = req.params;
+        const { confirmRentalAssignment } = require('../../utils/ride_booking_functions.js');
+        const confirmedRide = await confirmRentalAssignment(rideId, driverId);
+
+        try {
+            const io = getSocketIO();
+            if (io) {
+                const payload = {
+                    rideId: String(confirmedRide._id),
+                    confirmationStatus: confirmedRide.rentalMatchState?.confirmationStatus || 'confirmed',
+                    driverConfirmedAt: confirmedRide.rentalMatchState?.driverConfirmedAt,
+                };
+                io.to(`ride_${confirmedRide._id}`).emit('rentalDriverConfirmed', payload);
+                if (confirmedRide.userSocketId) {
+                    io.to(confirmedRide.userSocketId).emit('rentalDriverConfirmed', payload);
+                }
+                io.to('admin').emit('rentalDriverConfirmed', payload);
+            }
+        } catch (sockErr) {
+            logger.warn('confirmRentalRide socket emit failed:', sockErr.message);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Rental assignment confirmed successfully',
+            ride: confirmedRide,
+        });
+    } catch (error) {
+        const status = error.code === 'RENTAL_CONFIRM_FAILED' ? 400 : 500;
+        return res.status(status).json({
+            success: false,
+            code: error.code || 'RENTAL_CONFIRM_ERROR',
+            message: error.message,
+        });
+    }
+};
+
 module.exports = {
+    confirmRentalRide,
     addDriver,
     registerDriver,
     patchDriverProfilePhoto,

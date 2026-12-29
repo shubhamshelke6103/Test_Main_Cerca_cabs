@@ -2,6 +2,7 @@
 const express = require('express');
 const {
   createRide,
+  getRentalPackages,
   getAllRides,
   getRideById,
   updateRide,
@@ -51,6 +52,10 @@ router.post('/calculate-fare', calculateFare);
 // Calculate fare for all vehicle types
 // POST /rides/calculate-all-fares
 router.post('/calculate-all-fares', calculateAllFares);
+
+// Get available hourly rental packages (public)
+// GET /rides/rental-packages
+router.get('/rental-packages', getRentalPackages);
 
 // Get all rides
 // GET /rides

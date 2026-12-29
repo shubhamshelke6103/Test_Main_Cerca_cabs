@@ -14,6 +14,11 @@ const {
 const {
   computeRideEarningsSplit
 } = require('./rideEarningsSplit')
+const {
+  getRentalConfig,
+  computeRentalEarningsSplit,
+  stripOtpForDriverPayload
+} = require('./rentalPricing')
 const Driver = require('../Models/Driver/driver.model')
 const User = require('../Models/User/user.model')
 const Ride = require('../Models/Driver/ride.model')
@@ -53,6 +58,9 @@ const {
   getUserNotifications,
   createEmergencyAlert,
   resolveEmergency,
+  confirmRentalAssignment,
+  escalateUnconfirmedRental,
+  isRentalRide,
   autoAssignDriver,
   searchDriversWithProgressiveRadius,
   getDriverRideAccessProfile,
@@ -2382,7 +2390,9 @@ function initializeSocket (server) {
           ...(assignedRide.toObject ? assignedRide.toObject() : assignedRide),
           isFullDayBooking
         }
-        const driverRidePayload = sanitizeRideContactsForDriver(rideWithMetadata)
+        const driverRidePayload = stripOtpForDriverPayload(
+          sanitizeRideContactsForDriver(rideWithMetadata)
+        )
         const riderRidePayload = sanitizeRideContactsForRider(rideWithMetadata)
 
         const roomName = `ride_${rideId}`
@@ -3032,6 +3042,41 @@ function initializeSocket (server) {
       }
     })
 
+    // Driver confirms they are on the way for an assigned scheduled rental
+    socket.on('rentalDriverConfirmed', async data => {
+      try {
+        const { rideId, driverId } = data || {}
+        if (!rideId || !driverId) {
+          socket.emit('rideError', { message: 'rideId and driverId are required' })
+          return
+        }
+        const confirmedRide = await confirmRentalAssignment(rideId, driverId)
+        const payload = {
+          rideId: String(confirmedRide._id),
+          confirmationStatus: confirmedRide.rentalMatchState?.confirmationStatus || 'confirmed',
+          driverConfirmedAt: confirmedRide.rentalMatchState?.driverConfirmedAt || new Date(),
+          driver: confirmedRide.driver
+            ? {
+                _id: confirmedRide.driver._id,
+                name: confirmedRide.driver.name,
+                rating: confirmedRide.driver.rating,
+                profilePic: confirmedRide.driver.profilePic || null,
+                vehicleInfo: confirmedRide.driver.vehicleInfo || null
+              }
+            : null
+        }
+        socket.emit('rentalDriverConfirmed', { success: true, ...payload })
+        io.to(`ride_${confirmedRide._id}`).emit('rentalDriverConfirmed', payload)
+        if (confirmedRide.userSocketId) {
+          io.to(confirmedRide.userSocketId).emit('rentalDriverConfirmed', payload)
+        }
+        io.to('admin').emit('rentalDriverConfirmed', payload)
+      } catch (err) {
+        logger.error('rentalDriverConfirmed error:', err)
+        socket.emit('rideError', { message: err.message, code: err.code || 'RENTAL_CONFIRM_FAILED' })
+      }
+    })
+
     socket.on('rideStarted', async data => {
       try {
         logger.info(
@@ -3066,15 +3111,22 @@ function initializeSocket (server) {
           }
         }
 
-        // Verify OTP if provided
+        // Verify OTP if provided; MANDATORY for hourly rental rides
         if (otp) {
           const { success } = await verifyStartOtp(rideId, otp)
           if (!success) {
             logger.warn(`Invalid start OTP - rideId: ${rideId}`)
-            socket.emit('rideError', { message: 'Invalid OTP' })
+            socket.emit('rideError', { message: 'Invalid OTP', code: 'INVALID_OTP' })
             return
           }
           logger.info(`OTP verified, starting ride - rideId: ${rideId}`)
+        } else if (isRentalRide(ride) && !ride.startOtpVerifiedAt) {
+          logger.warn(`Blocked rental ride start without 4-digit OTP - rideId: ${rideId}`)
+          socket.emit('rideError', {
+            message: '4-digit start OTP verification is required to begin a rental trip',
+            code: 'RENTAL_START_OTP_REQUIRED'
+          })
+          return
         }
 
         const startedRide = await startRide(rideId)
@@ -4622,12 +4674,54 @@ function initializeSocket (server) {
         const ride = await Ride.findById(data.rideId).populate('rider driver')
 
         if (ride) {
-          // Emit rideCancelled event since emergency cancels the ride
-          // This ensures frontend clears ride state properly
+          const isRentalSosActive = isRentalRide(ride) && Boolean(ride.sosState?.active)
+          const emergencyNumbers = {
+            primary: '112',
+            police: '100',
+            nationalEmergency: '112'
+          }
+          const lastKnownLocation = {
+            type: 'Point',
+            coordinates:
+              emergency?.location?.coordinates ||
+              ride.driver?.location?.coordinates ||
+              null
+          }
+          const riderDetails = ride.rider
+            ? {
+                id: ride.rider._id,
+                name: ride.rider.fullName || ride.rider.name || null,
+                phone: ride.rider.phoneNumber || ride.rider.phone || null
+              }
+            : null
+          const driverDetails = ride.driver
+            ? {
+                id: ride.driver._id,
+                name: ride.driver.name || null,
+                phone: ride.driver.phone || null,
+                profilePic: ride.driver.profilePic || null,
+                vehicleType: ride.driver.vehicleInfo?.vehicleType || ride.vehicleType || null,
+                licensePlate: ride.driver.vehicleInfo?.licensePlate || null,
+                vehicleModel: [ride.driver.vehicleInfo?.make, ride.driver.vehicleInfo?.model].filter(Boolean).join(' ') || null
+              }
+            : null
+          const enrichedAlert = {
+            emergency,
+            rideId: String(ride._id),
+            rideType: ride.rideType || 'normal',
+            bookingType: ride.bookingType || 'INSTANT',
+            rentalPackageCode: ride.rentalPackage?.code || null,
+            emergencyNumbers,
+            riderDetails,
+            driverDetails,
+            lastKnownLocation,
+            rideKeptActive: isRentalSosActive
+          }
+
+          // Only cancel & emit rideCancelled for non-rental SOS (rental keeps live tracking alive)
           const cancellationReason = `Emergency: ${
             data.reason || 'Emergency alert triggered'
           }`
-
           const rideCancelledPayload = {
             rideId: ride._id,
             ride: ride,
@@ -4635,44 +4729,31 @@ function initializeSocket (server) {
             cancelledBy: 'system'
           }
 
-          // Strategy 1: Emit directly to rider socket (if available)
           if (ride.userSocketId) {
-            io.to(ride.userSocketId).emit('rideCancelled', rideCancelledPayload)
-            io.to(ride.userSocketId).emit('emergencyAlert', emergency)
-            logger.warn(
-              `Ride cancelled and emergency alert sent to rider socket - rideId: ${data.rideId}, socketId: ${ride.userSocketId}`
-            )
+            if (!isRentalSosActive) io.to(ride.userSocketId).emit('rideCancelled', rideCancelledPayload)
+            io.to(ride.userSocketId).emit('emergencyAlert', enrichedAlert)
           }
-          
-          // Strategy 2: Emit directly to driver socket (if available)
+
           if (ride.driverSocketId) {
-            io.to(ride.driverSocketId).emit('rideCancelled', rideCancelledPayload)
-            io.to(ride.driverSocketId).emit('emergencyAlert', emergency)
-            logger.warn(
-              `Ride cancelled and emergency alert sent to driver socket - rideId: ${data.rideId}, socketId: ${ride.driverSocketId}`
-            )
+            if (!isRentalSosActive) io.to(ride.driverSocketId).emit('rideCancelled', rideCancelledPayload)
+            io.to(ride.driverSocketId).emit('emergencyAlert', enrichedAlert)
           }
 
-          // Strategy 3: Emit to ride room as backup (any client in room receives it)
-          io.to(`ride_${ride._id}`).emit('rideCancelled', rideCancelledPayload)
-          io.to(`ride_${ride._id}`).emit('emergencyAlert', emergency)
+          if (!isRentalSosActive) {
+            io.to(`ride_${ride._id}`).emit('rideCancelled', rideCancelledPayload)
+            io.to('admin').emit('rideStatusUpdated', {
+              rideId: ride._id.toString(),
+              status: 'cancelled',
+              ride: ride
+            })
+          }
+          io.to(`ride_${ride._id}`).emit('emergencyAlert', enrichedAlert)
 
-          io.to('admin').emit('rideStatusUpdated', {
-            rideId: ride._id.toString(),
-            status: 'cancelled',
-            ride: ride
-          })
-
+          // Broadcast enriched SOS payload to ALL admins (dashboard + support)
+          io.to('admin').emit('emergencyAlert', enrichedAlert)
+          io.to('admin_support_online').emit('emergencyAlert', enrichedAlert)
           logger.warn(
-            `Emergency alert sent to ride room - rideId: ${data.rideId}, room: ride_${ride._id}`
-          )
-
-          // Strategy 4: Broadcast to ALL admins (dashboard and support)
-          // Emit to both admin rooms to ensure all admins receive it
-          io.to('admin').emit('emergencyAlert', emergency)
-          io.to('admin_support_online').emit('emergencyAlert', emergency)
-          logger.warn(
-            `Emergency broadcast sent to all admins (admin + admin_support_online) - rideId: ${data.rideId}`
+            `Emergency broadcast sent to all admins (admin + admin_support_online) - rideId: ${data.rideId}, keptActive: ${isRentalSosActive}`
           )
 
           // Create notifications
@@ -5152,10 +5233,40 @@ async function storeRideEarnings (ride, retryCount = 0) {
     // ============================
     // CALCULATE EARNINGS
     // ============================
-    const {
-      platformFee: roundedPlatformFee,
-      driverEarning: roundedDriverEarning
-    } = computeRideEarningsSplit(grossFare, (await require('../Models/Admin/settings.modal').findOne())?.pricingConfigurations || {})
+    const settingsForSplit = await require('../Models/Admin/settings.modal').findOne().lean()
+    let roundedPlatformFee
+    let roundedDriverEarning
+    let allocationMethod = 'formula'
+
+    if (isRentalRide(ride) && ride.rentalPackage?.baseFare != null) {
+      const rentalConfig = getRentalConfig(settingsForSplit || {})
+      const rentalBaseFare = Math.min(grossFare, Number(ride.rentalPackage.baseFare) || grossFare)
+      const rentalOverageFare = Math.max(0, Math.round((grossFare - rentalBaseFare) * 100) / 100)
+      const rentalSplit = computeRentalEarningsSplit({
+        baseFare: rentalBaseFare,
+        overageFare: rentalOverageFare,
+        config: {
+          commission: {
+            baseCommissionPercent:
+              ride.rentalPackage.baseCommissionPercent ??
+              rentalConfig.commission.baseCommissionPercent,
+            overageCommissionPercent:
+              ride.rentalPackage.overageCommissionPercent ??
+              rentalConfig.commission.overageCommissionPercent
+          }
+        }
+      })
+      roundedPlatformFee = rentalSplit.platformFee
+      roundedDriverEarning = rentalSplit.driverEarning
+      allocationMethod = 'rental_tiered'
+    } else {
+      const stdSplit = computeRideEarningsSplit(
+        grossFare,
+        settingsForSplit?.pricingConfigurations || {}
+      )
+      roundedPlatformFee = stdSplit.platformFee
+      roundedDriverEarning = stdSplit.driverEarning
+    }
 
     // Structured logging for earnings calculation
     logger.info('earnings.calculated', {
@@ -5163,7 +5274,7 @@ async function storeRideEarnings (ride, retryCount = 0) {
       grossFare,
       platformFee: roundedPlatformFee,
       driverEarning: roundedDriverEarning,
-      allocationMethod: 'formula',
+      allocationMethod,
       calculatedTotal: roundedPlatformFee + roundedDriverEarning,
       timestamp: new Date().toISOString()
     })

@@ -14,6 +14,11 @@ const {
     seedVehicleDistanceTiers,
     resolveVehicleDistanceTiersFromSettings,
 } = require('../utils/farePricingEngine');
+const {
+    getRentalConfig,
+    validateRentalConfig,
+    formatPublicRentalCatalog,
+} = require('../utils/rentalPricing');
 
 const ensureVehicleServiceDistanceTiers = (vehicleServices, perKmRate = 12) => {
     const out = remapVehicleServicesInput({ ...(vehicleServices || {}) });
@@ -244,6 +249,63 @@ const updateSettings = async (req, res) => {
                 ...existingSettings.payoutConfigurations,
                 ...req.body.payoutConfigurations
             };
+        }
+
+        if (req.body.rentalPricingConfigurations) {
+            try {
+                validateRentalConfig(req.body.rentalPricingConfigurations);
+            } catch (validationErr) {
+                return res.status(400).json({ message: validationErr.message });
+            }
+            const existingRental = getRentalConfig(existingSettings);
+            const incoming = req.body.rentalPricingConfigurations;
+            const mergedRental = {
+                ...existingRental,
+                ...incoming,
+                surgeCap: {
+                    ...existingRental.surgeCap,
+                    ...(incoming.surgeCap || {}),
+                },
+                commission: {
+                    ...existingRental.commission,
+                    ...(incoming.commission || {}),
+                },
+                cancellationFees: {
+                    ...existingRental.cancellationFees,
+                    ...(incoming.cancellationFees || {}),
+                },
+                overageRates: {
+                    cercaZip: {
+                        ...existingRental.overageRates.cercaZip,
+                        ...(incoming.overageRates?.cercaZip || {}),
+                    },
+                    cercaGlide: {
+                        ...existingRental.overageRates.cercaGlide,
+                        ...(incoming.overageRates?.cercaGlide || {}),
+                    },
+                    cercaTitan: {
+                        ...existingRental.overageRates.cercaTitan,
+                        ...(incoming.overageRates?.cercaTitan || {}),
+                    },
+                },
+                scheduling: {
+                    ...existingRental.scheduling,
+                    ...(incoming.scheduling || {}),
+                },
+                passThroughPolicy: {
+                    ...existingRental.passThroughPolicy,
+                    ...(incoming.passThroughPolicy || {}),
+                },
+                packages: incoming.packages !== undefined
+                    ? incoming.packages
+                    : existingRental.packages,
+            };
+            try {
+                validateRentalConfig(mergedRental);
+            } catch (validationErr) {
+                return res.status(400).json({ message: validationErr.message });
+            }
+            updateData.rentalPricingConfigurations = mergedRental;
         }
 
         if (req.body.driverSettlementConfigurations) {
@@ -582,10 +644,31 @@ const getPublicSettings = async (req, res) => {
                 }
                 return pc;
             })(),
-            vehicleServices: vehicleServicesForResponse
+            vehicleServices: vehicleServicesForResponse,
+            rentalPricingConfigurations: formatPublicRentalCatalog(settings),
         });
     } catch (error) {
         res.status(500).json({ message: 'Error fetching public settings', error });
+    }
+};
+
+/**
+ * @desc    Get public hourly rental packages & rules
+ * @route   GET /settings/rental-packages
+ */
+const getPublicRentalPackages = async (req, res) => {
+    try {
+        const settings = await Settings.findOne().lean();
+        res.status(200).json({
+            success: true,
+            data: formatPublicRentalCatalog(settings || {}),
+        });
+    } catch (error) {
+        res.status(500).json({
+            success: false,
+            message: 'Error fetching rental packages',
+            error: error.message || error,
+        });
     }
 };
 
@@ -598,4 +681,5 @@ module.exports = {
     getVehicleServices,
     getPublicSettings,
     getSystemSettings,
+    getPublicRentalPackages,
 };

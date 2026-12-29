@@ -37,6 +37,7 @@ const {
     updateDriverIntercityToggle,
     getUpcomingBookings,
     acceptRide,
+    confirmRentalRide,
     rejectAcceptedRide,
     markCashCollected,
     uploadPriorityDocument,
@@ -198,6 +199,14 @@ router.get('/:id/upcoming-bookings', getUpcomingBookings);
 router.post(
     '/:driverId/rides/:rideId/accept',
     acceptRide
+);
+
+// Route for a driver to confirm they are on the way for an assigned scheduled rental
+router.post(
+    '/:driverId/rides/:rideId/confirm-rental',
+    authenticateDriver,
+    requireOwnDriverId,
+    confirmRentalRide
 );
 
 // Route for a driver to reject an accidentally accepted ride before start

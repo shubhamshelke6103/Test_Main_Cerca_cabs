@@ -93,9 +93,9 @@ const getSharedLiveLocationPayload = async shareToken => {
     }
   } else {
     const ride = await Ride.findById(share.ride)
-      .populate('driver', 'name location vehicleInfo')
+      .populate('driver', 'name rating profilePic location vehicleInfo')
       .select(
-        'status pickupAddress dropoffAddress pickupLocation dropoffLocation actualStartTime actualEndTime'
+        'status rideType bookingType vehicleType pickupAddress dropoffAddress pickupLocation dropoffLocation actualStartTime actualEndTime scheduledAt rentalPackage rentalMatchState'
       )
       .lean()
 
@@ -110,23 +110,54 @@ const getSharedLiveLocationPayload = async shareToken => {
       throw new Error('Ride is no longer active for shared live location')
     }
 
+    const isRental =
+      String(ride.rideType || '').toLowerCase() === 'rental' ||
+      String(ride.bookingType || '').toUpperCase() === 'RENTAL'
+
     payload = {
       ownerModel: 'User',
       ride: {
         id: ride._id,
         status: ride.status,
+        rideType: ride.rideType || 'normal',
+        bookingType: ride.bookingType || 'INSTANT',
+        vehicleType: ride.vehicleType || null,
         pickupAddress: ride.pickupAddress,
         dropoffAddress: ride.dropoffAddress,
         pickupLocation: ride.pickupLocation,
         dropoffLocation: ride.dropoffLocation,
         actualStartTime: ride.actualStartTime,
-        actualEndTime: ride.actualEndTime
+        actualEndTime: ride.actualEndTime,
+        rentalStatus: isRental
+          ? {
+              packageCode: ride.rentalPackage?.code || null,
+              packageLabel: ride.rentalPackage?.label || null,
+              durationHours: ride.rentalPackage?.durationHours || null,
+              includedKm: ride.rentalPackage?.includedKm || null,
+              scheduledAt: ride.scheduledAt || null,
+              startedAt: ride.actualStartTime || null,
+              elapsedMinutes: ride.actualStartTime
+                ? Math.max(0, Math.floor((Date.now() - new Date(ride.actualStartTime).getTime()) / 60000))
+                : 0,
+              confirmationStatus: ride.rentalMatchState?.confirmationStatus || null
+            }
+          : null
       },
       driver: ride.driver
         ? {
             name: ride.driver.name,
+            rating: ride.driver.rating ?? null,
+            profilePic: ride.driver.profilePic || null,
             location: ride.driver.location || null,
-            vehicleInfo: ride.driver.vehicleInfo || null
+            vehicleInfo: ride.driver.vehicleInfo
+              ? {
+                  make: ride.driver.vehicleInfo.make || null,
+                  model: ride.driver.vehicleInfo.model || null,
+                  color: ride.driver.vehicleInfo.color || null,
+                  licensePlate: ride.driver.vehicleInfo.licensePlate || null,
+                  vehicleType: ride.driver.vehicleInfo.vehicleType || null
+                }
+              : null
           }
         : null
     }

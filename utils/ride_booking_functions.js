@@ -24,6 +24,13 @@ const {
   resolveCanonicalVehicleTier
 } = require('./vehicleServicesKeys')
 const {
+  getRentalConfig,
+  calculateRentalCompletionFare,
+  evaluateRentalCancellationFee,
+  doTimeSlotsOverlap,
+  stripOtpForDriverPayload
+} = require('./rentalPricing')
+const {
   calculateInstantFare,
   resolveVehiclePricingConfig,
   calculateIntercityDistanceFare,
@@ -605,6 +612,7 @@ const toStoredFareBreakdown = (fb, extras = {}) => {
     pricingComputedAt: fb.pricingComputedAt,
     rawDistanceFare: fb.rawDistanceFare,
     rawTimeFare: fb.rawTimeFare,
+    ...(fb.rentalBilling ? { rentalBilling: fb.rentalBilling } : {}),
     ...extras,
   }
 }
@@ -1364,6 +1372,98 @@ const calculateIntercityFareBreakdown = ({
 }
 
 const isIntercityRide = ride => String(ride?.rideType || '').toLowerCase() === 'intercity'
+const isRentalRide = ride =>
+  String(ride?.rideType || '').toLowerCase() === 'rental' ||
+  String(ride?.bookingType || '').toUpperCase() === 'RENTAL'
+
+/**
+ * Find eligible nearby drivers for an hourly rental ride.
+ * Matches canonical vehicle tier (cercaZip / cercaGlide / cercaTitan),
+ * excludes drivers with overlapping rental slots, and sorts by
+ * highest rating DESC then nearest distance ASC.
+ */
+const getRentalEligibleDrivers = async ({
+  pickupLocation,
+  vehicleType,
+  slotStartAt = null,
+  slotEndAt = null,
+  batchSize = 5,
+  excludeDriverIds = [],
+  matchRadiusMeters = 15000
+}) => {
+  const canonicalTier = resolveCanonicalVehicleTier(vehicleType) || vehicleType
+  const candidates = await Driver.find({
+    location: {
+      $near: {
+        $geometry: {
+          type: 'Point',
+          coordinates: pickupLocation.coordinates
+        },
+        $maxDistance: matchRadiusMeters
+      }
+    },
+    isActive: true,
+    isOnline: true,
+    isBusy: false,
+    ...(excludeDriverIds.length ? { _id: { $nin: excludeDriverIds } } : {})
+  })
+    .select('name phone rating totalRatings profilePic socketId fcmToken location vehicleInfo assignedFleetVehicleId rideAccess vehicles isBusy isOnline')
+    .limit(Math.max(batchSize * 6, 40))
+
+  const pickupCoords = pickupLocation.coordinates
+  const tierMatched = []
+  for (const driver of candidates) {
+    if (canonicalTier) {
+      const canAccept = await driverCanAcceptRideType(driver, canonicalTier)
+      if (!canAccept) continue
+    }
+    tierMatched.push(driver)
+  }
+
+  let available = tierMatched
+  if (slotStartAt && slotEndAt && tierMatched.length > 0) {
+    const busyRentals = await Ride.find({
+      driver: { $in: tierMatched.map(d => d._id) },
+      rideType: 'rental',
+      status: { $in: ['accepted', 'upcoming', 'arrived', 'in_progress'] },
+      'rentalMatchState.slotStartAt': { $lt: new Date(slotEndAt) },
+      'rentalMatchState.slotEndAt': { $gt: new Date(slotStartAt) }
+    })
+      .select('driver rentalMatchState.slotStartAt rentalMatchState.slotEndAt')
+      .lean()
+
+    const conflictingDriverIds = new Set()
+    for (const r of busyRentals) {
+      if (
+        doTimeSlotsOverlap(
+          slotStartAt,
+          slotEndAt,
+          r.rentalMatchState?.slotStartAt,
+          r.rentalMatchState?.slotEndAt
+        )
+      ) {
+        conflictingDriverIds.add(String(r.driver))
+      }
+    }
+    available = tierMatched.filter(d => !conflictingDriverIds.has(String(d._id)))
+  }
+
+  return available
+    .sort((a, b) => {
+      const ratingDiff = (Number(b.rating) || 0) - (Number(a.rating) || 0)
+      if (Math.abs(ratingDiff) > 0.001) return ratingDiff
+      const aCoords = a.location?.coordinates || []
+      const bCoords = b.location?.coordinates || []
+      const aDist = aCoords.length === 2
+        ? calculateHaversineDistance(pickupCoords[1], pickupCoords[0], aCoords[1], aCoords[0])
+        : Number.MAX_SAFE_INTEGER
+      const bDist = bCoords.length === 2
+        ? calculateHaversineDistance(pickupCoords[1], pickupCoords[0], bCoords[1], bCoords[0])
+        : Number.MAX_SAFE_INTEGER
+      return aDist - bDist
+    })
+    .slice(0, batchSize)
+}
 
 const getIntercityEligibleDrivers = async ({
   pickupLocation,
@@ -1762,6 +1862,40 @@ const assignDriverToRide = async (rideId, driverId, driverSocketId) => {
       throw new Error(`Ride is no longer available (status: ${rideForCheck.status})`)
     }
 
+    // 2️⃣ RENTAL slot overlap conflict check
+    let rentalAssignFields = null
+    if (isRentalRide(rideForCheck)) {
+      const Settings = require('../Models/Admin/settings.modal.js')
+      const settings = await Settings.findOne().lean()
+      const rentalConfig = getRentalConfig(settings || {})
+      const slotStart = rideForCheck.rentalMatchState?.slotStartAt || rideForCheck.scheduledAt
+      const slotEnd = rideForCheck.rentalMatchState?.slotEndAt
+      if (slotStart && slotEnd) {
+        const bufferMs = (rentalConfig.scheduling.slotBufferMinutes || 30) * 60 * 1000
+        const bufferedStart = new Date(new Date(slotStart).getTime() - bufferMs)
+        const bufferedEnd = new Date(new Date(slotEnd).getTime() + bufferMs)
+        const conflict = await Ride.findOne({
+          _id: { $ne: rideId },
+          driver: driverId,
+          rideType: 'rental',
+          status: { $in: ['accepted', 'upcoming', 'arrived', 'in_progress'] },
+          'rentalMatchState.slotStartAt': { $lt: bufferedEnd },
+          'rentalMatchState.slotEndAt': { $gt: bufferedStart }
+        }).select('_id').lean()
+        if (conflict) {
+          throw new Error('Driver already has an overlapping rental booking')
+        }
+      }
+      const now = new Date()
+      const confirmWindowMs = (rentalConfig.scheduling.driverConfirmWindowMinutes || 7) * 60 * 1000
+      rentalAssignFields = {
+        'rentalMatchState.driverAssignedAt': now,
+        'rentalMatchState.confirmationStatus': 'awaiting_confirmation',
+        'rentalMatchState.confirmationDeadlineAt': new Date(now.getTime() + confirmWindowMs),
+        'rentalMatchState.driverConfirmedAt': null
+      }
+    }
+
     // 2️⃣ DATE_WISE conflict check
     if (rideForCheck.bookingType === 'DATE_WISE') {
       const conflict = await Ride.findOne({
@@ -1795,7 +1929,8 @@ const assignDriverToRide = async (rideId, driverId, driverSocketId) => {
         $set: {
           driver: driverId,
           driverSocketId,
-          status: 'accepted'
+          status: 'accepted',
+          ...(rentalAssignFields || {})
         }
       },
       {
@@ -2031,6 +2166,15 @@ const assignStackedDriverToRide = async (rideId, driverId, driverSocketId) => {
 
 const startRide = async rideId => {
   try {
+    const existing = await Ride.findById(rideId).select('rideType bookingType startOtpVerifiedAt status')
+    if (!existing) throw new Error('Ride not found')
+
+    if (isRentalRide(existing) && !existing.startOtpVerifiedAt) {
+      const otpErr = new Error('4-digit start OTP verification is required before starting a rental trip')
+      otpErr.code = 'RENTAL_START_OTP_REQUIRED'
+      throw otpErr
+    }
+
     const ride = await Ride.findByIdAndUpdate(
       rideId,
       { status: 'in_progress' },
@@ -2039,8 +2183,128 @@ const startRide = async rideId => {
     if (!ride) throw new Error('Ride not found')
     return ride
   } catch (error) {
+    if (error.code === 'RENTAL_START_OTP_REQUIRED') throw error
     throw new Error(`Error starting ride: ${error.message}`)
   }
+}
+
+/**
+ * Driver confirms they are on the way for an assigned scheduled rental.
+ */
+const confirmRentalAssignment = async (rideId, driverId) => {
+  const now = new Date()
+  const ride = await Ride.findOneAndUpdate(
+    {
+      _id: rideId,
+      driver: driverId,
+      rideType: 'rental',
+      status: { $in: ['accepted', 'upcoming', 'arrived'] }
+    },
+    {
+      $set: {
+        'rentalMatchState.confirmationStatus': 'confirmed',
+        'rentalMatchState.driverConfirmedAt': now
+      }
+    },
+    { new: true }
+  ).populate('driver rider')
+  if (!ride) {
+    const err = new Error('Rental ride not found or not assigned to this driver')
+    err.code = 'RENTAL_CONFIRM_FAILED'
+    throw err
+  }
+  return ride
+}
+
+/**
+ * Escalate an unconfirmed or driver-cancelled rental:
+ * unassign driver, add to rejectedDrivers, mark priority re-dispatch,
+ * re-queue immediately in BullMQ, and alert operations.
+ */
+const escalateUnconfirmedRental = async (rideId, io = null, reason = 'Driver did not confirm in time') => {
+  const ride = await Ride.findById(rideId)
+  if (!ride || !isRentalRide(ride)) return null
+  if (!['accepted', 'upcoming', 'requested'].includes(ride.status)) return null
+
+  const previousDriverId = ride.driver ? String(ride.driver) : null
+  const now = new Date()
+
+  const updateSet = {
+    status: 'requested',
+    driverSocketId: null,
+    'rentalMatchState.confirmationStatus': 'escalated',
+    'rentalMatchState.confirmationDeadlineAt': null,
+    'rentalMatchState.driverAssignedAt': null,
+    'rentalMatchState.driverConfirmedAt': null,
+    'rentalMatchState.isPriorityRedispatch': true,
+    'rentalMatchState.lastEscalatedAt': now
+  }
+
+  const updateOps = {
+    $set: updateSet,
+    $unset: { driver: 1 },
+    $inc: { 'rentalMatchState.escalationCount': 1 }
+  }
+  if (previousDriverId) {
+    updateOps.$addToSet = { rejectedDrivers: previousDriverId }
+  }
+
+  const updated = await Ride.findByIdAndUpdate(rideId, updateOps, { new: true })
+
+  if (previousDriverId) {
+    try {
+      await Driver.findByIdAndUpdate(previousDriverId, { isBusy: false, busyUntil: null })
+      await validateAndFixDriverStatus(previousDriverId)
+    } catch (e) {
+      logger.warn(`escalateUnconfirmedRental driver cleanup failed: ${e.message}`)
+    }
+  }
+
+  try {
+    await clearRideRedisKeys(rideId)
+  } catch (e) {
+    logger.warn(`escalateUnconfirmedRental redis cleanup failed: ${e.message}`)
+  }
+
+  // Re-queue immediately as a priority dispatch
+  try {
+    const { rideBookingQueue } = require('../src/queues/rideBooking.queue')
+    await rideBookingQueue.add(
+      'process-ride',
+      { rideId: String(rideId), mode: 'rental', priority: true },
+      {
+        priority: 1,
+        jobId: `ride_${String(rideId)}_rental_escalation_${updated.rentalMatchState.escalationCount}`
+      }
+    )
+  } catch (qErr) {
+    logger.error(`escalateUnconfirmedRental queue failed for ${rideId}: ${qErr.message}`)
+  }
+
+  // Ops alert
+  const alertPayload = {
+    rideId: String(rideId),
+    rideType: 'rental',
+    vehicleType: updated.vehicleType,
+    rentalPackageCode: updated.rentalPackage?.code || null,
+    scheduledAt: updated.scheduledAt,
+    previousDriverId,
+    escalationCount: updated.rentalMatchState?.escalationCount || 1,
+    reason,
+    isPriorityRedispatch: true,
+    timestamp: now.toISOString()
+  }
+  try {
+    const targetIo = io || require('./socket.js').getSocketIO()
+    if (targetIo) {
+      targetIo.to('admin').emit('rentalEscalationAlert', alertPayload)
+      targetIo.to('admin_support_online').emit('rentalEscalationAlert', alertPayload)
+    }
+  } catch (sockErr) {
+    logger.warn(`escalateUnconfirmedRental socket emit failed: ${sockErr.message}`)
+  }
+
+  return updated
 }
 
 const completeRide = async (rideId, fare, options = {}) => {
@@ -4111,6 +4375,22 @@ const cancelRide = async (
     let skipStandardRefunds = false
     let driverInProgressSettlementSnapshot = null
     let beforeStartSettlementSnapshot = null
+    let rentalCancellationResult = null
+
+    if (isRentalRide(originalRide) && normalizedCancelledBy !== 'system') {
+      const Settings = require('../Models/Admin/settings.modal.js')
+      const settings = await Settings.findOne().lean()
+      const rentalConfig = getRentalConfig(settings || {})
+      rentalCancellationResult = evaluateRentalCancellationFee({
+        ride: originalRide,
+        cancelledBy: normalizedCancelledBy,
+        now: new Date(),
+        config: rentalConfig
+      })
+      if (normalizedCancelledBy === 'rider') {
+        skipStandardRefunds = true
+      }
+    }
 
     if (normalizedCancelledBy === 'driver' && originalStatus === 'in_progress') {
       if (
@@ -4129,6 +4409,7 @@ const cancelRide = async (
       originalStatus
     )
     if (
+      !isRentalRide(originalRide) &&
       ENABLE_BEFORE_START_PARTIAL_CHARGE &&
       normalizedCancelledBy === 'rider' &&
       isBeforeStartOtpWindow
@@ -4181,6 +4462,13 @@ const cancelRide = async (
     if (driverInProgressSettlementSnapshot) {
       updateData.driverInProgressCancelSettlement = driverInProgressSettlementSnapshot
       updateData.cancellationFee = driverInProgressSettlementSnapshot.riderPenaltyAmount
+    }
+    if (rentalCancellationResult) {
+      updateData.cancellationFee = rentalCancellationResult.feeAmount
+      updateData['rentalMatchState.confirmationStatus'] = 'cancelled'
+      if (rentalCancellationResult.feeAmount > 0) {
+        updateData.paymentStatus = 'pending'
+      }
     }
     if (beforeStartSettlementSnapshot) {
       updateData.beforeStartCancelSettlement = beforeStartSettlementSnapshot
@@ -4340,6 +4628,21 @@ const cancelRide = async (
           if (driverInProgressSettlementSnapshot.additionalDue <= 0) {
             await finalizeDriverInProgressCancelLedger(rideId)
           }
+        } else if (skipStandardRefunds && rentalCancellationResult) {
+          if (rentalCancellationResult.feeAmount > 0 && ride.driver) {
+            const driverSharePct = rentalCancellationResult.driverSharePercent
+            const platformSharePct = rentalCancellationResult.platformSharePercent
+            await recordCancellationFeeAdminEarnings(
+              ride,
+              rentalCancellationResult.feeAmount,
+              {
+                cancellationSettlement: {
+                  cancellationFeeSplitPlatformPercent: platformSharePct,
+                  cancellationFeeSplitDriverPercent: driverSharePct
+                }
+              }
+            )
+          }
         } else if (skipStandardRefunds && beforeStartSettlementSnapshot) {
           await creditDriverForBeforeStartCancel(ride, beforeStartSettlementSnapshot)
         } else if (!skipStandardRefunds) {
@@ -4461,8 +4764,13 @@ const verifyStartOtp = async (rideId, providedOtp) => {
       throw new Error('Ride is not in accepted, arrived, or upcoming state')
     }
 
-    if (ride.startOtp !== providedOtp) {
+    if (String(ride.startOtp) !== String(providedOtp).trim()) {
       throw new Error('Invalid OTP')
+    }
+
+    if (!ride.startOtpVerifiedAt) {
+      ride.startOtpVerifiedAt = new Date()
+      await ride.save()
     }
 
     return { success: true, ride }
@@ -4578,6 +4886,55 @@ const recalculateRideFare = async (rideId) => {
   try {
     const ride = await Ride.findById(rideId)
     if (!ride) throw new Error('Ride not found')
+
+    if (isRentalRide(ride)) {
+      const Settings = require('../Models/Admin/settings.modal.js')
+      const settings = await Settings.findOne().lean()
+      const rentalConfig = getRentalConfig(settings || {})
+      const actualDistance =
+        ride.actualDistanceInKm > 0
+          ? ride.actualDistanceInKm
+          : ride.distanceInKm || ride.estimatedDistanceInKm || 0
+      const actualDuration =
+        ride.actualDuration !== undefined && ride.actualDuration !== null
+          ? ride.actualDuration
+          : ride.estimatedDuration || 0
+
+      const rentalCalc = calculateRentalCompletionFare({
+        packageSnapshot: ride.rentalPackage,
+        actualDurationMinutes: actualDuration,
+        actualDistanceKm: actualDistance,
+        config: rentalConfig
+      })
+
+      return {
+        baseFare: rentalCalc.baseFare,
+        distanceFare: rentalCalc.extraDistanceFare,
+        timeFare: rentalCalc.extraTimeFare,
+        subtotal: rentalCalc.finalFare,
+        fareAfterMinimum: rentalCalc.finalFare,
+        discount: 0,
+        pickupWaitCharge: 0,
+        finalFare: rentalCalc.finalFare,
+        distanceTierBreakdown: [],
+        timeMultiplier: ride.rentalPackage?.peakMultiplier || 1,
+        pricingComputedAt: new Date().toISOString(),
+        rentalBilling: {
+          includedKm: rentalCalc.includedKm,
+          includedMinutes: rentalCalc.includedMinutes,
+          gracePeriodMinutes: rentalCalc.gracePeriodMinutes,
+          billableExtraKm: rentalCalc.billableExtraKm,
+          billableExtraMinutes: rentalCalc.billableExtraMinutes,
+          extraDistanceFare: rentalCalc.extraDistanceFare,
+          extraTimeFare: rentalCalc.extraTimeFare,
+          overageTotal: rentalCalc.overageTotal,
+          packageFloorApplied: rentalCalc.packageFloorApplied,
+          baseCommissionPercent: rentalCalc.baseCommissionPercent,
+          overageCommissionPercent: rentalCalc.overageCommissionPercent,
+          passThroughPolicy: rentalCalc.passThroughPolicy
+        }
+      }
+    }
 
     if (isIntercityRide(ride)) {
       const Settings = require('../Models/Admin/settings.modal.js')
@@ -5296,6 +5653,23 @@ const createEmergencyAlert = async emergencyData => {
       description: description || ''
     })
 
+    const rideBeforeSos = await Ride.findById(rideId).select('rideType bookingType status driver').lean()
+    const keepRentalActive = rideBeforeSos && isRentalRide(rideBeforeSos)
+
+    if (keepRentalActive) {
+      // Preserve live GPS tracking and share links during active rental SOS until ops resolves
+      await Ride.findByIdAndUpdate(rideId, {
+        $set: {
+          'sosState.active': true,
+          'sosState.triggeredAt': new Date(),
+          'sosState.lastEmergencyId': emergency._id,
+          'sosState.resolvedAt': null
+        }
+      })
+      logger.warn(`SOS triggered on rental ride ${rideId}: keeping ride active for live tracking until ops resolves`)
+      return emergency
+    }
+
     // Update ride status
     await Ride.findByIdAndUpdate(rideId, {
       status: 'cancelled',
@@ -5867,7 +6241,7 @@ const getScheduledRidesToStart = async () => {
         { bookingType: { $ne: 'INSTANT' } },
         { rideType: 'intercity', scheduleType: 'scheduled' }
       ],
-      rideType: { $ne: 'intercity' },
+      rideType: { $nin: ['intercity', 'rental'] },
       status: 'accepted',
       'bookingMeta.startTime': {
         $lte: now,
@@ -5937,6 +6311,10 @@ module.exports = {
   calculateIntercityFareBreakdown,
   getIntercityPricingConfig,
   getIntercityEligibleDrivers,
+  getRentalEligibleDrivers,
+  confirmRentalAssignment,
+  escalateUnconfirmedRental,
+  isRentalRide,
   validateAndFixDriverStatus,
   recalculateRideFare,
   // Redis cleanup utilities (multi-instance safe)

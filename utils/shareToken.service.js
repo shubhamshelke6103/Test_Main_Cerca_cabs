@@ -56,6 +56,11 @@ function generateTokenForRide(ride) {
   if (ride.status === 'completed' || ride.status === 'cancelled') {
     // If ride is already completed/cancelled, expire immediately
     expiresAt = new Date();
+  } else if (String(ride.rideType || '').toLowerCase() === 'rental' || String(ride.bookingType || '').toUpperCase() === 'RENTAL') {
+    const durationMin = Number(ride.rentalPackage?.durationMinutes) || (Number(ride.rentalPackage?.durationHours) || 12) * 60;
+    const ttlMinutes = Math.min(24 * 60, Math.max(180, durationMin + 180));
+    const baseMs = ride.scheduledAt ? Math.max(Date.now(), new Date(ride.scheduledAt).getTime()) : Date.now();
+    expiresAt = new Date(baseMs + ttlMinutes * 60 * 1000);
   } else {
     // Set expiration to 24 hours from now (or when ride completes, whichever comes first)
     // The actual expiration will be checked when ride completes
@@ -98,11 +103,28 @@ function validateShareToken(token, expiresAt) {
   };
 }
 
+function buildShareChannelLinks(shareUrl, ride) {
+  const isRental =
+    String(ride?.rideType || '').toLowerCase() === 'rental' ||
+    String(ride?.bookingType || '').toUpperCase() === 'RENTAL';
+  const label = isRental && ride?.rentalPackage?.label
+    ? `Cerca Rental (${ride.rentalPackage.label})`
+    : 'Cerca ride';
+  const message = `Track my ${label} live: ${shareUrl}`;
+  const encoded = encodeURIComponent(message);
+  return {
+    message,
+    whatsappShareUrl: `https://wa.me/?text=${encoded}`,
+    smsShareUrl: `sms:?body=${encoded}`,
+  };
+}
+
 module.exports = {
   generateShareToken,
   isValidTokenFormat,
   isTokenExpired,
   generateTokenForRide,
-  validateShareToken
+  validateShareToken,
+  buildShareChannelLinks
 };
 

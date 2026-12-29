@@ -44,13 +44,77 @@ const createEmergencyAlert = async (req, res) => {
         const emergency = await createEmergencyAlertFromRideBooking(payload);
 
         const populatedEmergency = await Emergency.findById(emergency._id)
-            .populate('ride')
-            .populate('triggeredBy', 'name fullName phone email');
+            .populate({
+                path: 'ride',
+                populate: [
+                    { path: 'rider', select: 'fullName name phoneNumber phone email' },
+                    { path: 'driver', select: 'name phone profilePic location vehicleInfo vehicleType' }
+                ]
+            })
+            .populate('triggeredBy', 'name fullName phone phoneNumber email');
+
+        const emergencyNumbers = {
+            primary: '112',
+            police: '100',
+            nationalEmergency: '112',
+        };
+        const r = populatedEmergency?.ride;
+        const lastKnownLocation = {
+            coordinates: populatedEmergency?.location?.coordinates ||
+                r?.driver?.location?.coordinates ||
+                [location.longitude, location.latitude],
+            type: 'Point',
+        };
+        const riderDetails = r?.rider
+            ? {
+                id: r.rider._id,
+                name: r.rider.fullName || r.rider.name || null,
+                phone: r.rider.phoneNumber || r.rider.phone || null,
+            }
+            : null;
+        const driverDetails = r?.driver
+            ? {
+                id: r.driver._id,
+                name: r.driver.name || null,
+                phone: r.driver.phone || null,
+                profilePic: r.driver.profilePic || null,
+                vehicleType: r.driver.vehicleInfo?.vehicleType || r.vehicleType || null,
+                licensePlate: r.driver.vehicleInfo?.licensePlate || null,
+                vehicleModel: [r.driver.vehicleInfo?.make, r.driver.vehicleInfo?.model].filter(Boolean).join(' ') || null,
+            }
+            : null;
+
+        const opsAlertPayload = {
+            emergency: populatedEmergency,
+            rideId: String(rideId),
+            rideType: r?.rideType || 'normal',
+            bookingType: r?.bookingType || 'INSTANT',
+            rentalPackageCode: r?.rentalPackage?.code || null,
+            emergencyNumbers,
+            riderDetails,
+            driverDetails,
+            lastKnownLocation,
+        };
+
+        try {
+            const { getSocketIO } = require('../../utils/socket.js');
+            const io = getSocketIO();
+            if (io) {
+                io.to('admin').emit('emergencyAlert', opsAlertPayload);
+                io.to('admin_support_online').emit('emergencyAlert', opsAlertPayload);
+            }
+        } catch (socketErr) {
+            logger.warn(`Could not emit SOS alert to admin rooms: ${socketErr.message}`);
+        }
 
         logger.warn(`EMERGENCY ALERT CREATED: ${emergency._id} for ride ${rideId}`);
         res.status(201).json({
             message: 'Emergency alert created successfully',
             emergency: populatedEmergency,
+            emergencyNumbers,
+            riderDetails,
+            driverDetails,
+            lastKnownLocation,
         });
     } catch (error) {
         logger.error('Error creating emergency alert:', error);

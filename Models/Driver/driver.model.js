@@ -289,7 +289,7 @@ const driverSchema = new mongoose.Schema({
   },
   currentRideType: {
     type: String,
-    enum: ['normal', 'intercity', 'whole_day', 'custom', null],
+    enum: ['normal', 'intercity', 'whole_day', 'custom', 'rental', null],
     default: null
   },
   currentRideId: {

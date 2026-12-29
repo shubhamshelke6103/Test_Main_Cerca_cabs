@@ -167,7 +167,7 @@ const rideSchema = new mongoose.Schema(
     // =========================
     rideType: {
       type: String,
-      enum: ['normal', 'whole_day', 'custom', 'intercity'],
+      enum: ['normal', 'whole_day', 'custom', 'intercity', 'rental'],
       default: 'normal'
     },
 
@@ -197,6 +197,65 @@ const rideSchema = new mongoose.Schema(
       dayReminderSentAt: { type: Date, default: null },
       hourReminderSentAt: { type: Date, default: null },
       nextBatchAt: { type: Date, default: null }
+    },
+
+    // =========================
+    // Hourly Rental Snapshot & Dispatch State
+    // =========================
+    rentalPackage: {
+      code: { type: String, default: null },
+      label: { type: String, default: null },
+      durationHours: { type: Number, default: null },
+      durationMinutes: { type: Number, default: null },
+      includedKm: { type: Number, default: null },
+      baseFare: { type: Number, default: null },
+      rawBasePrice: { type: Number, default: null },
+      peakMultiplier: { type: Number, default: 1 },
+      gracePeriodMinutes: { type: Number, default: 10 },
+      extraKmRate: { type: Number, default: null },
+      extraMinuteRate: { type: Number, default: null },
+      cancellationFee: { type: Number, default: null },
+      baseCommissionPercent: { type: Number, default: 12 },
+      overageCommissionPercent: { type: Number, default: 12 },
+      passThroughPolicy: {
+        tollsAndStateTaxes: { type: String, enum: ['direct'], default: 'direct' },
+        parking: { type: String, enum: ['direct'], default: 'direct' }
+      }
+    },
+
+    rentalMatchState: {
+      slotStartAt: { type: Date, default: null },
+      slotEndAt: { type: Date, default: null },
+      dispatchedAt: { type: Date, default: null },
+      driverAssignedAt: { type: Date, default: null },
+      confirmationStatus: {
+        type: String,
+        enum: ['queued', 'awaiting_confirmation', 'confirmed', 'escalated', 'cancelled'],
+        default: 'queued'
+      },
+      confirmationDeadlineAt: { type: Date, default: null },
+      driverConfirmedAt: { type: Date, default: null },
+      escalationCount: { type: Number, default: 0 },
+      isPriorityRedispatch: { type: Boolean, default: false },
+      lastEscalatedAt: { type: Date, default: null },
+      reminder30SentAt: { type: Date, default: null },
+      reminder15SentAt: { type: Date, default: null },
+      currentBatchDriverIds: {
+        type: [mongoose.Schema.Types.ObjectId],
+        ref: 'Driver',
+        default: []
+      }
+    },
+
+    sosState: {
+      active: { type: Boolean, default: false },
+      triggeredAt: { type: Date, default: null },
+      lastEmergencyId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Emergency',
+        default: null
+      },
+      resolvedAt: { type: Date, default: null }
     },
 
     bookingType: {
@@ -319,6 +378,23 @@ const rideSchema = new mongoose.Schema(
       pricingComputedAt: String,
       rawDistanceFare: Number,
       rawTimeFare: Number,
+      rentalBilling: {
+        includedKm: { type: Number, default: null },
+        includedMinutes: { type: Number, default: null },
+        gracePeriodMinutes: { type: Number, default: null },
+        billableExtraKm: { type: Number, default: 0 },
+        billableExtraMinutes: { type: Number, default: 0 },
+        extraDistanceFare: { type: Number, default: 0 },
+        extraTimeFare: { type: Number, default: 0 },
+        overageTotal: { type: Number, default: 0 },
+        packageFloorApplied: { type: Boolean, default: false },
+        baseCommissionPercent: { type: Number, default: null },
+        overageCommissionPercent: { type: Number, default: null },
+        passThroughPolicy: {
+          tollsAndStateTaxes: { type: String, default: 'direct' },
+          parking: { type: String, default: 'direct' }
+        }
+      },
     },
 
     riderRating: {
@@ -606,6 +682,8 @@ rideSchema.pre('validate', function (next) {
 rideSchema.index({ status: 1, createdAt: -1 })
 rideSchema.index({ rider: 1, status: 1, actualEndTime: -1 })
 rideSchema.index({ rideType: 1, scheduleType: 1, status: 1, scheduledAt: 1 })
+rideSchema.index({ rideType: 1, status: 1, 'rentalMatchState.slotStartAt': 1, 'rentalMatchState.slotEndAt': 1 })
+rideSchema.index({ rideType: 1, 'rentalMatchState.confirmationStatus': 1, 'rentalMatchState.confirmationDeadlineAt': 1 })
 rideSchema.index({
   rider: 1,
   status: 1,

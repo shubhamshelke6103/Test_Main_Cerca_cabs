@@ -76,7 +76,7 @@ const validateShareTokenMiddleware = async (req, res, next) => {
 
     // Find ride by share token
     const ride = await Ride.findOne({ shareToken })
-      .populate('driver', 'name rating vehicleInfo')
+      .populate('driver', 'name rating profilePic vehicleInfo location')
       .populate('rider', 'fullName')
 
     if (!ride) {
@@ -138,9 +138,30 @@ const validateShareTokenMiddleware = async (req, res, next) => {
  * Removes sensitive information
  */
 function sanitizeRideData(ride) {
+  const isRental =
+    String(ride.rideType || '').toLowerCase() === 'rental' ||
+    String(ride.bookingType || '').toUpperCase() === 'RENTAL'
+  const rentalStatus = isRental ? {
+    packageCode: ride.rentalPackage?.code || null,
+    packageLabel: ride.rentalPackage?.label || null,
+    durationHours: ride.rentalPackage?.durationHours || null,
+    includedKm: ride.rentalPackage?.includedKm || null,
+    scheduledAt: ride.scheduledAt || null,
+    startedAt: ride.actualStartTime || null,
+    expectedEndAt: ride.actualStartTime && ride.rentalPackage?.durationMinutes
+      ? new Date(new Date(ride.actualStartTime).getTime() + ride.rentalPackage.durationMinutes * 60000)
+      : (ride.rentalMatchState?.slotEndAt || null),
+    elapsedMinutes: ride.actualStartTime
+      ? Math.max(0, Math.floor((Date.now() - new Date(ride.actualStartTime).getTime()) / 60000))
+      : 0,
+    confirmationStatus: ride.rentalMatchState?.confirmationStatus || null,
+  } : null
+
   const sanitized = {
     _id: ride._id,
     status: ride.status,
+    rideType: ride.rideType || 'normal',
+    bookingType: ride.bookingType || 'INSTANT',
     pickupLocation: ride.pickupLocation,
     dropoffLocation: ride.dropoffLocation,
     pickupAddress: ride.pickupAddress,
@@ -153,6 +174,7 @@ function sanitizeRideData(ride) {
     estimatedArrivalTime: ride.estimatedArrivalTime,
     driverArrivedAt: ride.driverArrivedAt,
     actualStartTime: ride.actualStartTime,
+    rentalStatus,
     createdAt: ride.createdAt,
     updatedAt: ride.updatedAt,
     // Ride sharing info
@@ -165,12 +187,14 @@ function sanitizeRideData(ride) {
     driver: ride.driver ? {
       name: ride.driver.name,
       rating: ride.driver.rating,
+      profilePic: ride.driver.profilePic || null,
       location: ride.driver.location || null, // Include driver location for tracking
       vehicleInfo: ride.driver.vehicleInfo ? {
         make: ride.driver.vehicleInfo.make,
         model: ride.driver.vehicleInfo.model,
         color: ride.driver.vehicleInfo.color,
-        licensePlate: ride.driver.vehicleInfo.licensePlate
+        licensePlate: ride.driver.vehicleInfo.licensePlate,
+        vehicleType: ride.driver.vehicleInfo.vehicleType || null
       } : null
     } : null,
     // Rider info (minimal - no personal details)

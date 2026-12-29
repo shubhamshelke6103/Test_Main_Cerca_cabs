@@ -13,10 +13,16 @@ const {
     searchDriversWithProgressiveRadius,
     getIntercityEligibleDrivers,
     getIntercityPricingConfig,
+    getRentalEligibleDrivers,
+    isRentalRide,
     createNotification,
     cancelRide,
     clearWorkerLock
 } = require('../../utils/ride_booking_functions')
+const {
+    getRentalConfig,
+    stripOtpForDriverPayload
+} = require('../../utils/rentalPricing')
 
 const { getSocketIO } = require('../../utils/socket')
 
@@ -122,6 +128,95 @@ const rideBookingWorker = new Worker(
     }
 
     const io = getSocketIO()
+
+    if (isRentalRide(ride)) {
+      const settings = await require('../../Models/Admin/settings.modal').findOne().lean()
+      const rentalConfig = getRentalConfig(settings || {})
+      const isPriority = Boolean(job.data.priority || ride.rentalMatchState?.isPriorityRedispatch)
+
+      const rentalDrivers = await getRentalEligibleDrivers({
+        pickupLocation: ride.pickupLocation,
+        vehicleType: ride.vehicleType || ride.vehicleService,
+        slotStartAt: ride.rentalMatchState?.slotStartAt || ride.scheduledAt,
+        slotEndAt: ride.rentalMatchState?.slotEndAt,
+        batchSize: rentalConfig.scheduling.batchSize || 5,
+        excludeDriverIds: ride.rejectedDrivers || [],
+        matchRadiusMeters: rentalConfig.scheduling.matchRadiusMeters || 15000
+      })
+
+      if (!rentalDrivers.length) {
+        logger.warn(`No eligible rental drivers found for ride ${rideId} (priority: ${isPriority})`)
+        if (io) {
+          io.to('admin').emit('rentalEscalationAlert', {
+            rideId: String(rideId),
+            rideType: 'rental',
+            vehicleType: ride.vehicleType,
+            rentalPackageCode: ride.rentalPackage?.code || null,
+            scheduledAt: ride.scheduledAt,
+            reason: isPriority
+              ? 'No drivers available for priority rental re-dispatch'
+              : 'No drivers available for scheduled rental dispatch',
+            isPriorityRedispatch: isPriority,
+            timestamp: new Date().toISOString()
+          })
+          io.to('admin_support_online').emit('rentalEscalationAlert', {
+            rideId: String(rideId),
+            rideType: 'rental',
+            vehicleType: ride.vehicleType,
+            rentalPackageCode: ride.rentalPackage?.code || null,
+            scheduledAt: ride.scheduledAt,
+            reason: 'No rental drivers available',
+            isPriorityRedispatch: isPriority,
+            timestamp: new Date().toISOString()
+          })
+        }
+        try { await clearWorkerLock(rideId) } catch {}
+        return
+      }
+
+      const driverIds = []
+      const driverPayload = stripOtpForDriverPayload(ride)
+      for (const driver of rentalDrivers) {
+        driverIds.push(driver._id)
+        if (driver.socketId) {
+          io.to(driver.socketId).emit('newRideRequest', {
+            ...driverPayload,
+            offerContext: isPriority ? 'rental_priority' : 'rental',
+            isPriorityRedispatch: isPriority
+          })
+        }
+        try {
+          await createNotification({
+            recipientId: driver._id,
+            recipientModel: 'Driver',
+            title: isPriority ? 'Priority Rental Request' : 'Hourly Rental Request',
+            message: `${ride.rentalPackage?.label || 'Hourly'} rental (${ride.vehicleType}) pickup soon. Confirm within ${rentalConfig.scheduling.driverConfirmWindowMinutes} mins.`,
+            type: 'ride_request',
+            relatedRide: rideId,
+            data: {
+              rideId: String(rideId),
+              rideType: 'rental',
+              packageCode: ride.rentalPackage?.code || null,
+              isPriorityRedispatch: isPriority
+            }
+          })
+        } catch (err) {
+          logger.warn(`Rental notification failed for driver ${driver._id}: ${err.message}`)
+        }
+      }
+
+      await Ride.findByIdAndUpdate(rideId, {
+        $set: {
+          notifiedDrivers: [...new Set([...(ride.notifiedDrivers || []).map(String), ...driverIds.map(String)])],
+          'rentalMatchState.dispatchedAt': ride.rentalMatchState?.dispatchedAt || new Date(),
+          'rentalMatchState.currentBatchDriverIds': driverIds
+        }
+      })
+
+      logger.info(`✅ Rental dispatch sent for ride ${rideId} | drivers: ${driverIds.length} | priority: ${isPriority}`)
+      try { await clearWorkerLock(rideId) } catch {}
+      return
+    }
 
     if (isIntercityRide(ride)) {
       const batchIndex = Number(job.data.batchIndex || ride.intercityMatchState?.batchIndex || 0)

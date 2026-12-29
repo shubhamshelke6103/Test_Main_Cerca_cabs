@@ -70,6 +70,7 @@
                 <div class="card-body">
                     <div class="driver-info">
                         <div class="driver-avatar">
+                            <img id="driverPhoto" alt="Driver photo" style="display: none; width: 100%; height: 100%; object-fit: cover; border-radius: 50%;" />
                             <div class="avatar-placeholder" id="driverInitials">D</div>
                         </div>
                         <div class="driver-details">
@@ -133,6 +134,14 @@
                     <div class="detail-item" id="durationItem" style="display: none;">
                         <span class="detail-label">Estimated Duration</span>
                         <span class="detail-value" id="duration">-</span>
+                    </div>
+                    <div class="detail-item" id="rentalPackageItem" style="display: none;">
+                        <span class="detail-label">Rental Package</span>
+                        <span class="detail-value" id="rentalPackageValue">-</span>
+                    </div>
+                    <div class="detail-item" id="rentalElapsedItem" style="display: none;">
+                        <span class="detail-label">Rental Elapsed</span>
+                        <span class="detail-value" id="rentalElapsedValue">-</span>
                     </div>
                 </div>
             </div>

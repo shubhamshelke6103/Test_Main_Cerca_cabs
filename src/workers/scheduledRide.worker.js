@@ -13,8 +13,10 @@ const {
   startRide,
   updateRideStartTime,
   createNotification,
-  getScheduledRidesToStart
+  getScheduledRidesToStart,
+  escalateUnconfirmedRental
 } = require('../../utils/ride_booking_functions')
+const { getRentalConfig } = require('../../utils/rentalPricing')
 const { rideBookingQueue } = require('../queues/rideBooking.queue')
 
 /**
@@ -32,6 +34,17 @@ function initScheduledRideWorker () {
     if (!io) {
       throw new Error('Socket.IO instance required for scheduled worker')
     }
+
+    // Run every 1 minute for rental dispatch (T-60m), confirmation escalation (5–10m), and reminders (T-30m / T-15m)
+    cron.schedule('* * * * *', async () => {
+      try {
+        await queueScheduledRentalDispatches()
+        await checkRentalDriverConfirmations(io)
+        await sendRentalReminders(io)
+      } catch (error) {
+        logger.error('❌ Error in rental scheduler check:', error)
+      }
+    })
 
     // Run every 5 minutes
     cron.schedule('*/5 * * * *', async () => {
@@ -242,10 +255,105 @@ async function sendIntercityReminderNotification (ride, label, io) {
 /**
  * Auto-start a scheduled ride
  */
+async function queueScheduledRentalDispatches () {
+  try {
+    const now = new Date()
+    const Settings = require('../../Models/Admin/settings.modal')
+    const settings = await Settings.findOne().lean()
+    const rentalConfig = getRentalConfig(settings || {})
+    if (!rentalConfig.enabled) return
+
+    const leadMinutes = Math.min(60, Math.max(45, Number(rentalConfig.scheduling.dispatchLeadMinutes) || 60))
+    const windowEnd = new Date(now.getTime() + leadMinutes * 60 * 1000)
+
+    const rides = await Ride.find({
+      rideType: 'rental',
+      scheduleType: 'scheduled',
+      status: 'requested',
+      scheduledAt: { $gte: new Date(now.getTime() - 10 * 60 * 1000), $lte: windowEnd },
+      'rentalMatchState.dispatchedAt': null
+    }).select('_id').lean()
+
+    for (const ride of rides) {
+      await rideBookingQueue.add(
+        'process-ride',
+        { rideId: String(ride._id), mode: 'rental', batchIndex: 0 },
+        { jobId: `ride_${String(ride._id)}_rental_dispatch_0` }
+      )
+      await Ride.findByIdAndUpdate(ride._id, {
+        $set: { 'rentalMatchState.dispatchedAt': now }
+      })
+    }
+  } catch (error) {
+    logger.error('❌ Error queueing scheduled rental dispatches:', error)
+  }
+}
+
+async function checkRentalDriverConfirmations (io) {
+  try {
+    const now = new Date()
+    const overdue = await Ride.find({
+      rideType: 'rental',
+      status: { $in: ['accepted', 'upcoming'] },
+      'rentalMatchState.confirmationStatus': 'awaiting_confirmation',
+      'rentalMatchState.confirmationDeadlineAt': { $lte: now }
+    }).select('_id').lean()
+
+    for (const ride of overdue) {
+      logger.warn(`⚠️ Rental ${ride._id} driver confirmation expired — escalating`)
+      await escalateUnconfirmedRental(ride._id, io, 'Driver did not confirm within confirmation window')
+    }
+  } catch (error) {
+    logger.error('❌ Error checking rental driver confirmations:', error)
+  }
+}
+
+async function sendRentalReminders (io) {
+  try {
+    const now = new Date()
+    const Settings = require('../../Models/Admin/settings.modal')
+    const settings = await Settings.findOne().lean()
+    const rentalConfig = getRentalConfig(settings || {})
+    const r1 = Number(rentalConfig.scheduling.reminder1Minutes) || 30
+    const r2 = Number(rentalConfig.scheduling.reminder2Minutes) || 15
+    const lookahead = new Date(now.getTime() + (r1 + 5) * 60 * 1000)
+
+    const rides = await Ride.find({
+      rideType: 'rental',
+      scheduleType: 'scheduled',
+      status: { $in: ['accepted', 'upcoming'] },
+      driver: { $exists: true, $ne: null },
+      scheduledAt: { $gte: now, $lte: lookahead }
+    }).populate('driver rider')
+
+    for (const ride of rides) {
+      const minutesLeft = (new Date(ride.scheduledAt).getTime() - now.getTime()) / 60000
+      if (minutesLeft <= r1 && minutesLeft > r2 && !ride.rentalMatchState?.reminder30SentAt) {
+        await sendReminderNotification(ride, `${r1} minutes`, io)
+        await Ride.findByIdAndUpdate(ride._id, {
+          $set: { 'rentalMatchState.reminder30SentAt': now }
+        })
+      }
+      if (minutesLeft <= r2 && minutesLeft > 0 && !ride.rentalMatchState?.reminder15SentAt) {
+        await sendReminderNotification(ride, `${r2} minutes`, io)
+        await Ride.findByIdAndUpdate(ride._id, {
+          $set: { 'rentalMatchState.reminder15SentAt': now }
+        })
+      }
+    }
+  } catch (error) {
+    logger.error('❌ Error sending rental reminders:', error)
+  }
+}
+
 async function autoStartScheduledRide (ride, io) {
   try {
     if (ride.rideType === 'intercity') {
       logger.info(`Skipping auto-start for intercity ride ${ride._id}; driver will use the standard workflow from Upcoming`)
+      return
+    }
+    if (ride.rideType === 'rental') {
+      logger.info(`Skipping auto-start for rental ride ${ride._id}; requires 4-digit start OTP verification`)
       return
     }
     logger.info(`🚀 Auto-starting scheduled ride ${ride._id}`)
@@ -318,6 +426,7 @@ async function checkAndSendReminderNotifications (io) {
 
     const upcomingRides = await Ride.find({
       bookingType: { $ne: 'INSTANT' },
+      rideType: { $ne: 'rental' },
       status: 'accepted',
       'bookingMeta.startTime': {
         $gte: now,
