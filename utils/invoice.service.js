@@ -114,7 +114,26 @@ const createInvoiceSnapshot = (ride, invoiceNumber, options = {}) => {
     customer: rider?._id || ride.rider,
     driver: driver?._id || ride.driver || null,
     paymentReference: ride.razorpayPaymentId || ride.transactionId || null,
-    companySnapshot: configuredCompanyDetails(),
+    companySnapshot: ride.gstConfigSnapshot ? {
+      ...configuredCompanyDetails(),
+      name: ride.gstConfigSnapshot.supplier.legalName,
+      address: ride.gstConfigSnapshot.supplier.address,
+      gstin: ride.gstConfigSnapshot.supplier.gstin
+    } : configuredCompanyDetails(),
+    billingType: ride.billingType || 'personal',
+    businessSnapshot: ride.businessBillingSnapshot || null,
+    taxSnapshot: ride.taxSnapshot || null,
+    taxConfigSnapshot: ride.gstConfigSnapshot || null,
+    rentalSnapshot: ride.rentalPackage ? { package: ride.rentalPackage, billing: ride.fareBreakdown?.rentalBilling, actualKm: storedDistance, actualMinutes: hasStoredDuration ? storedDuration : derivedDuration } : null,
+    paymentSnapshot: getCurrentPayment(ride, totalAmount),
+    financialYear: financialYear(new Date()),
+    email: {
+      attempts: 0,
+      generation: 0,
+      to: ride.businessBillingSnapshot?.email || rider?.email || null,
+      status: (ride.gstConfigSnapshot?.email?.automatic || (!ride.gstConfigSnapshot && process.env.INVOICE_AUTO_EMAIL === 'true')) && (ride.businessBillingSnapshot?.email || rider?.email) ? 'pending' : 'disabled',
+      nextAttemptAt: new Date()
+    },
     customerSnapshot: { name: rider?.fullName || rider?.name || null },
     driverSnapshot: {
       name: options.snapshotCurrentDriver ? driver?.name || null : historicalDriver.name || null,
@@ -141,40 +160,41 @@ const createInvoiceSnapshot = (ride, invoiceNumber, options = {}) => {
   }
 }
 
-const allocateInvoiceNumber = async date => {
+const financialYear = date => {
+  const ist = new Date(new Date(date).getTime() + 330 * 60000)
+  const year = ist.getUTCFullYear() - (ist.getUTCMonth() < 3 ? 1 : 0)
+  return `${String(year).slice(-2)}${String(year + 1).slice(-2)}`
+}
+const allocateInvoiceNumber = async (date, numbering = { prefix: 'CER', digits: 6 }, kind = 'I') => {
+  const fy = financialYear(date || new Date())
+  const key = `gst-${numbering.prefix}-${kind}-${fy}`
   let counter
   try {
     counter = await InvoiceCounter.findOneAndUpdate(
-      { key: 'ride-invoice' },
+      { key },
       { $inc: { sequence: 1 } },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     )
   } catch (error) {
     if (error.code !== 11000) throw error
     counter = await InvoiceCounter.findOneAndUpdate(
-      { key: 'ride-invoice' },
+      { key },
       { $inc: { sequence: 1 } },
       { new: true }
     )
   }
-  const year = new Date(date || Date.now()).getUTCFullYear()
-  return `CERCA-${year}-${String(counter.sequence).padStart(8, '0')}`
+  if (counter.sequence >= 10 ** numbering.digits) throw new AppError('Invoice sequence exhausted; configure a new series', 409)
+  return `${numbering.prefix}${kind}/${fy}/${String(counter.sequence).padStart(numbering.digits, '0')}`
 }
 
 const ensureInvoiceForRide = async (rideId, suppliedRide = null, options = {}) => {
   let invoice = await Invoice.findOne({ ride: rideId })
-  const ride = suppliedRide || await Ride.findById(rideId).populate('rider', 'fullName name')
+  if (invoice) return invoice
+  const ride = suppliedRide || await Ride.findById(rideId).select('+businessBillingSnapshot +gstConfigSnapshot').populate('rider', 'fullName name email')
     .populate('driver', 'name vehicleInfo vehicles')
-  if (invoice) {
-    const paymentReference = ride?.razorpayPaymentId || ride?.transactionId || null
-    if (paymentReference && invoice.paymentReference !== paymentReference) {
-      invoice = await Invoice.findOneAndUpdate(
-        { _id: invoice._id },
-        { $set: { paymentReference } },
-        { new: true }
-      )
-    }
-    return invoice
+  if (ride?.billingType === 'business' && !ride.businessBillingSnapshot || ride?.taxSnapshot && !ride.gstConfigSnapshot) {
+    if (suppliedRide) return ensureInvoiceForRide(rideId, null, options)
+    throw new AppError('Historical billing snapshot missing; manual review required', 409, { code: 'INVOICE_SNAPSHOT_MISSING' })
   }
   if (!ride || ride.status !== 'completed') {
     throw new AppError('Invoice is available only for completed rides', 404, {
@@ -186,7 +206,7 @@ const ensureInvoiceForRide = async (rideId, suppliedRide = null, options = {}) =
     return null
   }
 
-  const invoiceNumber = await allocateInvoiceNumber(ride.actualEndTime || ride.updatedAt || ride.createdAt)
+  const invoiceNumber = await allocateInvoiceNumber(new Date(), ride.gstConfigSnapshot?.numbering)
   const snapshot = createInvoiceSnapshot(ride, invoiceNumber, options)
   try {
     invoice = await Invoice.findOneAndUpdate(
@@ -200,14 +220,6 @@ const ensureInvoiceForRide = async (rideId, suppliedRide = null, options = {}) =
     if (!invoice) throw error
   }
 
-  const paymentReference = ride.razorpayPaymentId || ride.transactionId || null
-  if (paymentReference && invoice.paymentReference !== paymentReference) {
-    invoice = await Invoice.findOneAndUpdate(
-      { _id: invoice._id },
-      { $set: { paymentReference } },
-      { new: true }
-    )
-  }
   return invoice
 }
 
@@ -252,6 +264,8 @@ const getCurrentPayment = (ride, totalAmount) => {
 }
 
 module.exports = {
+  allocateInvoiceNumber,
+  financialYear,
   ensureInvoiceForRide,
   getCurrentPayment,
   getRideTotal,

@@ -27,6 +27,7 @@ const disputeUpload = multer({
 });
 
 const router = express.Router();
+router.use(require('../../middleware/gstBilling').rejectProtectedBilling);
 
 // Specific routes MUST come before parameterized routes to avoid conflicts
 // GET /users/validate-token - Validate JWT token (must be before /:id)

@@ -43,6 +43,10 @@ function inspectMoney (value, field, { required = true } = {}) {
 function normalizeEarningFinancials (earning) {
   const patch = {}
   const issues = []
+  if (earning?.customerGstPaise) {
+    if (!Number.isSafeInteger(earning.customerGstPaise) || earning.customerGstPaise < 0 || earning.gstLiabilityModel !== 'company_collects') issues.push('customerGstPaise:unapproved_or_invalid')
+    if (!Number.isSafeInteger(earning.customerTotalPaise) || Math.round(Number(earning.grossFare) * 100) + earning.customerGstPaise !== earning.customerTotalPaise) issues.push('customerTotalPaise:inconsistent')
+  }
   const gross = inspectMoney(earning?.grossFare, 'grossFare')
   let fee = inspectMoney(earning?.platformFee, 'platformFee')
   let driver = inspectMoney(earning?.driverEarning, 'driverEarning')
@@ -87,7 +91,7 @@ function normalizeEarningFinancials (earning) {
   if (cashStatus === 'outstanding') {
     if (!receivable.ok || receivable.missing) {
       if (fee.ok) {
-        const amount = fee.value
+        const amount = fee.value + (earning.gstLiabilityModel === 'company_collects' ? (earning.customerGstPaise || 0) / 100 : 0)
         patch.cashPlatformReceivable = {
           ...(earning.cashPlatformReceivable || {}),
           amount,

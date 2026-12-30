@@ -3437,8 +3437,15 @@ const getDriverEarningsFormula = async (req, res) => {
             status: 'completed'
         }).sort({ createdAt: -1 });
 
+        const taxedRideIds = completedRides.filter(ride => ride.taxSnapshot).map(ride => ride._id);
+        const taxedEarnings = taxedRideIds.length ? await require('../../Models/Admin/adminEarnings.model').find({ rideId: { $in: taxedRideIds } }).lean() : [];
+        const taxedByRide = new Map(taxedEarnings.map(row => [String(row.rideId), row]));
+        const netFare = ride => ride.taxSnapshot ? ride.taxSnapshot.netFarePaise / 100 : (ride.fare || 0);
+        const splitForRide = ride => ride.taxSnapshot
+            ? (taxedByRide.get(String(ride._id)) || { platformFee: 0, driverEarning: 0 })
+            : computeRideEarningsSplit(ride.fare || 0);
         const recentRides = completedRides.slice(0, 10).map(ride => {
-            const split = computeRideEarningsSplit(ride.fare || 0);
+            const split = splitForRide(ride);
             return {
                 _id: ride._id,
                 fare: ride.fare,
@@ -3453,13 +3460,13 @@ const getDriverEarningsFormula = async (req, res) => {
             };
         });
 
-        const totalGrossEarnings = completedRides.reduce((sum, ride) => sum + (ride.fare || 0), 0);
+        const totalGrossEarnings = completedRides.reduce((sum, ride) => sum + netFare(ride), 0);
         const totalPlatformFees = completedRides.reduce(
-            (sum, ride) => sum + computeRideEarningsSplit(ride.fare || 0).platformFee,
+            (sum, ride) => sum + splitForRide(ride).platformFee,
             0
         );
         const totalDriverEarnings = completedRides.reduce(
-            (sum, ride) => sum + computeRideEarningsSplit(ride.fare || 0).driverEarning,
+            (sum, ride) => sum + splitForRide(ride).driverEarning,
             0
         );
         const totalRides = completedRides.length;

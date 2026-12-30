@@ -1,6 +1,9 @@
 const mongoose = require('mongoose');
 
 const adminEarningsSchema = new mongoose.Schema({
+    customerGstPaise: { type: Number, default: 0, min: 0 },
+    customerTotalPaise: { type: Number, min: 0 },
+    gstLiabilityModel: String,
     settlement: {
         version: Number,
         recognized: Boolean,
@@ -155,4 +158,3 @@ adminEarningsSchema.index({ driverId: 1, rideDate: -1 });
 adminEarningsSchema.index({ rideDate: -1 });
 
 module.exports = mongoose.model('AdminEarnings', adminEarningsSchema);
-

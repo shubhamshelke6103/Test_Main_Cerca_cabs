@@ -85,6 +85,29 @@ async function capturedOrder(driverId, amount) {
   return { order, payment, verify };
 }
 
+test('approved cash GST remains a separate liability while online net earnings auto-settle once', async () => {
+  const id = await driver()
+  const cashRow = await earning(id, 'CASH', 20, {
+    ride: { fare: 105 },
+    earning: { customerGstPaise: 500, customerTotalPaise: 10500, gstLiabilityModel: 'company_collects', cashPlatformReceivable: { amount: 25, status: 'outstanding' } }
+  })
+  await earning(id, 'RAZORPAY', 80, {
+    ride: { fare: 105 },
+    earning: { customerGstPaise: 500, customerTotalPaise: 10500, gstLiabilityModel: 'company_collects' }
+  })
+  const results = await Promise.all(Array.from({ length: 3 }, () => svc.withDriverTransaction(id, ctx => svc.prepare(id, ctx))))
+  const updated = await Earning.findById(cashRow._id).lean()
+  assert.equal(updated.platformFee, 20)
+  assert.equal(updated.driverEarning, 80)
+  assert.equal(updated.customerGstPaise, 500)
+  assert.equal(updated.settlement.originalDuesPaise, 2500)
+  assert.equal(updated.settlement.duesPaise, 0)
+  assert.equal(updated.settlement.reviewReason, undefined)
+  const rows = await Earning.find({ driverId: id }).lean()
+  assert.equal(rows.reduce((sum, row) => sum + (row.settlement.availablePaise || 0), 0), 5500)
+  assert.ok(results.length === 3)
+})
+
 test('integer paise validation and FIFO tie breaking', () => {
   assert.equal(paise(2.2), 220);
   for (const value of [Infinity, NaN, -1, {}, true, 'x']) assert.throws(() => paise(value));

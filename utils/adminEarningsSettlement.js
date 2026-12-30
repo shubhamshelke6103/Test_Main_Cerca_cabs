@@ -4,6 +4,7 @@
  * @param {number} platformFee - rounded platform fee for this earning row
  */
 function deriveAdminEarningsSettlementFields (ride, platformFee) {
+  const customerGst = ride?.taxSnapshot?.liabilityModel === 'company_collects' ? ride.taxSnapshot.taxPaise / 100 : 0
   const method = String(ride?.paymentMethod || '').toUpperCase()
   const riderPaid = ride?.paymentStatus === 'completed'
   const isCash = method === 'CASH'
@@ -16,9 +17,9 @@ function deriveAdminEarningsSettlementFields (ride, platformFee) {
   if (isCash) {
     paymentStatus = ride?.paymentStatus === 'refunded' ? 'refunded' : riderPaid ? 'completed' : 'pending'
     riderFundsStatus = riderPaid ? 'captured' : 'none'
-    if (riderPaid && platformFee > 0) {
+    if (riderPaid && platformFee + customerGst > 0) {
       cashPlatformReceivable = {
-        amount: Math.round(platformFee * 100) / 100,
+        amount: Math.round((platformFee + customerGst) * 100) / 100,
         status: 'outstanding',
         collectedAt: null,
         collectedBy: null,

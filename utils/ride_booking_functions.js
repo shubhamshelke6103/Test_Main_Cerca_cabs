@@ -702,7 +702,7 @@ const evaluateSubstantiveInstantTrip = ({
   }
 }
 
-const createRide = async rideData => {
+const createRide = async (rideData, billingAuth = {}) => {
   const riderId = rideData.riderId || rideData.rider
   if (!riderId) throw new Error('riderId (or rider) is required')
 
@@ -899,7 +899,7 @@ const createRide = async rideData => {
     let fareBreakdown
     let fare
     
-    if (rideData.fare && rideData.fare > 0) {
+    if (rideData.fare && rideData.fare > 0 && process.env.GST_CALCULATIONS_ENABLED !== 'true') {
       // Frontend provided fare - validate it but trust frontend calculation
       fare = rideData.fare
       logger.info(
@@ -1009,6 +1009,9 @@ const createRide = async rideData => {
     // ===============================
     const bookingType = rideData.bookingType || 'INSTANT'
     const bookingMeta = rideData.bookingMeta || {}
+    if (process.env.GST_CALCULATIONS_ENABLED === 'true' && bookingType !== 'INSTANT') {
+      throw new Error('Use the existing REST booking API for GST-enabled rental and scheduled bookings')
+    }
 
     if (bookingType === 'FULL_DAY') {
       if (!bookingMeta.startTime || !bookingMeta.endTime) {
@@ -1096,6 +1099,10 @@ const createRide = async rideData => {
     }
 
     // Add hybrid payment fields if present
+    rideDoc.billingType = rideData.billingType || 'personal'
+    rideDoc.pickupStateCode = rideData.pickupStateCode
+    rideDoc.recipientStateCode = rideData.recipientStateCode
+    await require('./gst/rideBilling').prepareBooking(billingAuth, rideDoc, settings, riderId)
     if (rideData.razorpayPaymentId) {
       rideDoc.razorpayPaymentId = rideData.razorpayPaymentId
     }
@@ -2332,7 +2339,7 @@ const completeRide = async (rideId, fare, options = {}) => {
           completionClaimedAt
         }
       },
-      { new: true }
+      { new: true, select: '+gstConfigSnapshot' }
     )
     if (!currentRide) {
       const existingRide = await Ride.findById(rideId)
@@ -2462,6 +2469,7 @@ const completeRide = async (rideId, fare, options = {}) => {
           `[Fare Recalculation] Fare recalculated - rideId: ${rideId}, oldFare: ₹${oldFare}, newFare: ₹${recalculatedFare}`
         )
       } catch (recalcError) {
+        if (currentRide.gstConfigSnapshot) throw recalcError
         logger.warn(
           `[Fare Recalculation] Failed to recalculate fare for rideId ${rideId}, using provided fare: ${recalcError.message}`
         )
@@ -2519,10 +2527,14 @@ const completeRide = async (rideId, fare, options = {}) => {
       recalculatedFare = agreedAtBookingForComplete
     }
 
+    const fareBeforeGst = recalculatedFare
+    const gst = require('./gst/rideBilling').calculateForRide(currentRide, fareBeforeGst, fareBreakdown || currentRide.fareBreakdown)
+    if (gst) recalculatedFare = gst.totalPaise / 100
     // Update ride with recalculated fare, fare breakdown, end time, duration, and status
     const updateData = {
       status: 'completed',
       fare: recalculatedFare,
+      ...(gst ? { fareBeforeGst, taxSnapshot: gst } : {}),
       actualEndTime: endTime,
       actualDuration: actualDuration,
       completionInProgress: false,
@@ -4990,7 +5002,7 @@ const recalculateRideFare = async (rideId) => {
     if (ride.bookingType !== 'INSTANT') {
       logger.info(`[Fare Recalculation] Skipping recalculation for booking type: ${ride.bookingType}`)
       const pickupWaitCharge = roundMoney(ride.pickupWait?.totalPickupWaitCharge || 0)
-      const baseFare = ride.fare || 0
+      const baseFare = ride.fareBeforeGst ?? ride.fare ?? 0
       return {
         baseFare: ride.fareBreakdown?.baseFare || 0,
         distanceFare: ride.fareBreakdown?.distanceFare || 0,

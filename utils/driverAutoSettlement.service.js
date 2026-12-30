@@ -65,7 +65,7 @@ function sourceAmounts(e, normalized = normalizeEarningFinancials(e)) {
       paise(normalized.values.tips, 'Ride.tips', { rideId: String(ride?._id || e?.rideId || '') })
     : 0;
   const due = sourceValid && cash
-    ? paise(normalized.values.platformFee, 'AdminEarnings.platformFee', { earningId: String(e?._id || '') })
+    ? paise(normalized.values.platformFee, 'AdminEarnings.platformFee', { earningId: String(e?._id || '') }) + (e.gstLiabilityModel === 'company_collects' ? (e.customerGstPaise || 0) : 0)
     : 0;
   return { credit, due, cash, valid: sourceValid, financialIssues: normalized.issues, fingerprint: createHash('sha256').update(JSON.stringify([credit, due, method, e.grossFare, ride?.fare, e.paymentStatus, e.riderFundsStatus, normalized.issues])).digest('hex') };
 }
@@ -138,7 +138,7 @@ async function loadAndReconcile(driverId, session) {
       row.settlement = { ...row.settlement, reviewReason: row.settlement?.reviewReason || `FINANCIAL_DATA_REQUIRES_REVIEW:${normalized.issues.join(',')}` };
     }
     if ((!row.settlementType || row.settlementType === 'completed') && row.rideId &&
-        Math.abs(Number(row.rideId.fare) - Number(row.grossFare)) > 0.005) {
+        Math.abs(Number(row.rideId.fare) - Number(row.grossFare) - (row.customerGstPaise || 0) / 100) > 0.005) {
       row.settlement = { ...row.settlement, reviewReason: 'FINAL_FARE_CHANGED_REQUIRES_REVIEW' };
     }
     const src = sourceAmounts(row, normalized);

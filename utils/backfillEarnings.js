@@ -246,6 +246,13 @@ async function backfillEarnings(options = {}) {
           continue;
         }
 
+        // GST earnings must use the live completion path; legacy backfill cannot
+        // repair approved tax/settlement allocations or issued invoices safely.
+        if (ride.taxSnapshot) {
+          errors.push({ rideId, error: 'GST ride requires accounting review; legacy backfill skipped' });
+          errorCount++;
+          continue;
+        }
         const grossFare = ride.fare || 0;
 
         if (grossFare <= 0) {
@@ -370,4 +377,3 @@ if (require.main === module) {
 }
 
 module.exports = { backfillEarnings };
-

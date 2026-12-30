@@ -25,6 +25,7 @@ const oauthProviderSchema = new Schema({
  */
 const userSchema = new Schema(
   {
+    businessProfile: { type: Schema.Types.Mixed, select: false },
     // Identity & Contact
     fullName: {
       type: String,

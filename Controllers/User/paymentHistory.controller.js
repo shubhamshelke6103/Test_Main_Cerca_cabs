@@ -103,6 +103,10 @@ const getPaymentHistory = asyncHandler(async (req, res) => {
     { rider: new mongoose.Types.ObjectId(req.userId), status: 'completed' }
   ]
   const statusCondition = paymentStatusCondition(req.query.paymentStatus)
+  if (req.query.billingType !== undefined) {
+    if (!['personal', 'business'].includes(req.query.billingType)) throw new AppError('Invalid billingType filter', 400)
+    conditions.push(req.query.billingType === 'personal' ? { billingType: { $in: ['personal', null] } } : { billingType: 'business' })
+  }
   if (statusCondition) conditions.push(statusCondition)
   if (startDate || endDate) {
     const rideDate = {
@@ -139,6 +143,8 @@ const getPaymentHistory = asyncHandler(async (req, res) => {
       {
         $project: {
           _id: 1,
+          billingType: 1,
+          taxSnapshot: 1,
           rider: 1,
           driver: 1,
           bookingId: 1,
@@ -193,6 +199,7 @@ const getPaymentHistory = asyncHandler(async (req, res) => {
     const payment = getCurrentPayment(ride, totalFare || 0)
     return {
       rideId: String(ride._id),
+      billingType: ride.billingType || 'personal',
       bookingId: String(ride.bookingId || ride._id),
       invoiceNumber: invoice?.invoiceNumber || null,
       rideDate: invoice?.tripSnapshot?.rideDate || getRideDate(ride),
@@ -243,6 +250,16 @@ const serializeInvoice = (ride, invoice) => {
   const payment = getCurrentPayment(ride, invoice.totalAmount)
   const storedFare = invoice.fareBreakdownSnapshot || {}
   const details = {
+    billingType: invoice.billingType || 'personal',
+    business: invoice.businessSnapshot || null,
+    gst: invoice.taxSnapshot || null,
+    rental: invoice.rentalSnapshot || null,
+    supplierState: invoice.taxConfigSnapshot?.supplier?.state,
+    supplierStateCode: invoice.taxConfigSnapshot?.supplier?.stateCode,
+    supplierPinCode: invoice.taxConfigSnapshot?.supplier?.pinCode,
+    declaration: invoice.taxConfigSnapshot?.invoiceDeclaration || null,
+    irp: { registered: false, status: invoice.taxConfigSnapshot?.irp?.status || 'not_assessed' },
+    emailStatus: invoice.email?.status || 'disabled',
     invoiceNumber: invoice.invoiceNumber,
     invoiceDate: invoice.issuedAt,
     bookingId: String(ride.bookingId || ride._id),
@@ -268,7 +285,7 @@ const serializeInvoice = (ride, invoice) => {
       additionalCharges: storedFare.driverAllowance ?? null,
       bookingPlatformFees: storedFare.platformFee ?? null,
       discount: storedFare.discount ?? null,
-      taxes: storedFare.taxAmount ?? storedFare.gstAmount ?? null,
+      taxes: invoice.taxSnapshot ? invoice.taxSnapshot.taxPaise / 100 : (storedFare.taxAmount ?? storedFare.gstAmount ?? null),
       finalPayableAmount: invoice.totalAmount
     },
     payment: {
@@ -286,9 +303,10 @@ const serializeInvoice = (ride, invoice) => {
 
 const getRideInvoice = asyncHandler(async (req, res) => {
   const { ride, invoice } = await getOwnedRideAndInvoice(req.params.rideId, req.userId)
+  res.set?.('Cache-Control', 'private, no-store')
   return res.status(200).json({
     success: true,
-    data: serializeInvoice(ride, invoice)
+    data: { ...serializeInvoice(ride, invoice), notes: await require('../../Models/User/invoiceNote.model').find({ invoice: invoice._id }).sort({ issuedAt: 1 }).lean() }
   })
 })
 
@@ -296,7 +314,7 @@ const downloadRideInvoice = asyncHandler(async (req, res) => {
   const { ride, invoice } = await getOwnedRideAndInvoice(req.params.rideId, req.userId)
   const details = serializeInvoice(ride, invoice)
   const pdf = await generateInvoicePdfBuffer(details, invoice.companySnapshot.logoPath)
-  const filename = `${invoice.invoiceNumber}.pdf`
+  const filename = `${invoice.invoiceNumber.replace(/\//g, '-')}.pdf`
   res.set({
     'Content-Type': 'application/pdf',
     'Content-Disposition': `attachment; filename="${filename}"`,
@@ -307,6 +325,7 @@ const downloadRideInvoice = asyncHandler(async (req, res) => {
 })
 
 module.exports = {
+  getOwnedRideAndInvoice,
   getPaymentHistory,
   getRideInvoice,
   downloadRideInvoice,

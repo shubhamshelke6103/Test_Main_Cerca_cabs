@@ -21,7 +21,7 @@ const validateEarningsForRide = async (rideId) => {
     }
 
     // Check if ride exists and is completed
-    const ride = await Ride.findById(rideId).select('fare status').lean()
+    const ride = await Ride.findById(rideId).select('fare status taxSnapshot').lean()
     if (!ride) {
       return {
         valid: false,
@@ -52,7 +52,7 @@ const validateEarningsForRide = async (rideId) => {
 
     // Verify grossFare matches ride.fare
     const fareTolerance = 0.01
-    if (Math.abs(earnings.grossFare - ride.fare) > fareTolerance) {
+    if (Math.abs(earnings.grossFare - (ride.taxSnapshot ? ride.taxSnapshot.netFarePaise / 100 : ride.fare)) > fareTolerance) {
       errors.push(
         `Fare mismatch - earnings.grossFare: ₹${earnings.grossFare}, ride.fare: ₹${ride.fare}, difference: ₹${Math.abs(earnings.grossFare - ride.fare)}`
       )

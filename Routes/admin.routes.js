@@ -83,9 +83,9 @@ router.delete('/:id', requireRole(['ADMIN']), deleteSubAdmin);
 router.post('/change-password', authLimiter, changeAdminPassword);
 
 // Routes for settings
-router.post('/settings', addSettings);
+router.post('/settings', require('../middleware/gstBilling').rejectProtectedBilling, addSettings);
 router.get('/settings', getSettings);
-router.put('/settings', updateSettings);
+router.put('/settings', require('../middleware/gstBilling').rejectProtectedBilling, updateSettings);
 router.patch('/settings/maintenance-mode', toggleMaintenanceMode);
 router.patch('/settings/force-update', toggleForceUpdate);
 

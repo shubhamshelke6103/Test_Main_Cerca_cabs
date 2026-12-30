@@ -262,15 +262,16 @@ const buildDestinationUpdateQuote = async ({
     rawFareBreakdown.fareAfterMinimum
   )
 
-  const { platformFee, driverEarning: driverEarnings } = computeRideEarningsSplit(
-    finalFare
-  )
+  const gst = require('../../utils/gst/rideBilling').calculateForRide(ride, finalFare, { ...rawFareBreakdown, discount })
+  const { platformFee, driverEarning: driverEarnings } = computeRideEarningsSplit(gst ? gst.netFarePaise / 100 : finalFare)
 
   return {
     distanceInKm: Math.round(distance * 100) / 100,
     estimatedDuration: duration,
     discount,
-    fare: finalFare,
+    fare: gst ? gst.totalPaise / 100 : finalFare,
+    fareBeforeGst: finalFare,
+    taxSnapshot: gst,
     fareBreakdown: {
       baseFare: rawFareBreakdown.baseFare,
       distanceFare: rawFareBreakdown.distanceFare,
@@ -320,7 +321,7 @@ const createRide = asyncHandler(async (req, res) => {
     // Rider Security (Extract from Token)
     // ============================
     const riderId =
-      getUserIdFromToken(req) || rideData.rider || rideData.riderId
+      req.userId || getUserIdFromToken(req) || rideData.rider || rideData.riderId
 
     if (!riderId) {
       throw new AppError('Rider authentication required', 401, {
@@ -865,6 +866,7 @@ const createRide = asyncHandler(async (req, res) => {
     // ============================
     // Create Ride
     // ============================
+    await require('../../utils/gst/rideBilling').prepareBooking(req, rideData, settings, riderId)
     const ride = new Ride({
       ...rideData,
       rideType,
@@ -989,6 +991,9 @@ const updateRide = asyncHandler(async (req, res) => {
 
   const rideId = req.params.id
   const updateData = req.body
+  if (['billingType', 'fare', 'fareBreakdown', 'paymentStatus', 'status', 'invoiceAutomation', 'invoiceId'].some(key => Object.hasOwn(updateData, key))) {
+    throw new AppError('Use the dedicated booking, completion and payment workflows for financial changes', 400)
+  }
 
     // ============================
     // Fetch Existing Ride
@@ -1139,7 +1144,7 @@ const loadRideForDestinationChange = async (rideId, userId) => {
   if (!mongoose.Types.ObjectId.isValid(rideId)) {
     return { error: { status: 404, body: { success: false, message: 'Ride not found' } } }
   }
-  const ride = await Ride.findById(rideId).populate('driver rider')
+  const ride = await Ride.findById(rideId).select('+gstConfigSnapshot').populate('driver rider')
   if (!ride) {
     return { error: { status: 404, body: { success: false, message: 'Ride not found' } } }
   }
@@ -1307,6 +1312,7 @@ const updateRideDestination = async (req, res) => {
     ride.estimatedDuration = quote.estimatedDuration
     ride.discount = quote.discount
     ride.fare = quote.fare
+    if (quote.taxSnapshot) { ride.taxSnapshot = quote.taxSnapshot; ride.fareBeforeGst = quote.fareBeforeGst }
     ride.fareBreakdown = quote.fareBreakdown
 
     if (!ride.destinationChangeLog) {
@@ -1761,14 +1767,16 @@ const calculateFare = async (req, res) => {
               overageRates: quote.overageRates,
               gracePeriodMinutes: quote.gracePeriodMinutes,
               cancellationFee: quote.cancellationFee,
-              passThroughFees: quote.passThroughFees
+              passThroughFees: quote.passThroughFees,
+              ...await require('../../utils/gst/rideBilling').quoteTax(req, settings, { baseFare: quote.baseFare, finalFare: quote.baseFare }, 'rental')
             }
           }
         })
       } catch (err) {
-        return res.status(400).json({
+        return res.status(err.statusCode || 400).json({
           success: false,
-          message: err.message
+          message: err.message,
+          code: err.code
         })
       }
     }
@@ -1908,7 +1916,8 @@ const calculateFare = async (req, res) => {
             driverAllowance: breakdown.driverAllowance,
             driverEarnings: null,
             platformFees: null,
-            adminEarnings: null
+            adminEarnings: null,
+            ...await require('../../utils/gst/rideBilling').quoteTax(req, settings, breakdown, 'intercity')
           },
           rideType: 'intercity',
           tripMode,
@@ -2023,7 +2032,8 @@ const calculateFare = async (req, res) => {
           // Earnings breakdown
           driverEarnings: driverEarnings,
           platformFees: platformFee,
-          adminEarnings: adminEarnings
+          adminEarnings: adminEarnings,
+          ...await require('../../utils/gst/rideBilling').quoteTax(req, settings, { ...fareBreakdown, discount, finalFare })
         },
         vehicleType: vehicleServiceKey,
         vehicleServiceKey: vehicleServiceKey
@@ -2031,9 +2041,10 @@ const calculateFare = async (req, res) => {
     })
   } catch (error) {
     logger.error('Error calculating fare:', error)
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: 'Error calculating fare',
+      code: error.code,
       error: error.message
     })
   }
@@ -2210,7 +2221,8 @@ const calculateAllFares = async (req, res) => {
         finalFare: Math.round(finalFare * 100) / 100,
         driverEarnings: driverEarnings,
         platformFees: platformFee,
-        adminEarnings: adminEarnings
+        adminEarnings: adminEarnings,
+        ...await require('../../utils/gst/rideBilling').quoteTax(req, settings, { ...fareBreakdown, discount, finalFare })
       }
     }
 
@@ -2224,9 +2236,10 @@ const calculateAllFares = async (req, res) => {
     })
   } catch (error) {
     logger.error('Error calculating all fares:', error)
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: 'Error calculating fares',
+      code: error.code,
       error: error.message
     })
   }

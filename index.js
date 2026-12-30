@@ -50,6 +50,7 @@ initRideAutoCancelWorker()
 initDriverOnlineTimeoutWorker()
 require('./src/workers/paymentDispute.worker')()
 require('./src/workers/driverSettlement.worker').startWorker()
+require('./src/workers/invoiceEmail.worker').start()
 
 /* =======================
    MIDDLEWARES
@@ -101,6 +102,7 @@ app.use('/users', require('./Routes/User/wallet.routes'))
 app.use('/users', require('./Routes/User/referral.routes'))
 app.use('/users', require('./Routes/User/support.routes'))
 app.use('/api/user', require('./Routes/User/paymentHistory.routes'))
+app.use('/admin/gst', require('./Routes/Admin/gst.routes'))
 
 app.use('/drivers', require('./Routes/Driver/driver.routes'))
 app.use('/drivers', require('./Routes/Driver/earnings.routes'))

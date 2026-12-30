@@ -70,7 +70,7 @@ async function verifyEarningsConsistency() {
     // 2. CHECK FARE CONSISTENCY
     // ============================
     logger.info('💰 Checking fare consistency...')
-    const earnings = await AdminEarnings.find({}).select('rideId grossFare').lean()
+    const earnings = await AdminEarnings.find({}).select('rideId grossFare customerGstPaise').lean()
     const fareMismatches = []
 
     for (const earning of earnings) {
@@ -86,7 +86,7 @@ async function verifyEarningsConsistency() {
 
       if (ride.status === 'completed') {
         const tolerance = 0.01
-        if (Math.abs(earning.grossFare - ride.fare) > tolerance) {
+        if (Math.abs(earning.grossFare + (earning.customerGstPaise || 0) / 100 - ride.fare) > tolerance) {
           fareMismatches.push({
             rideId: earning.rideId.toString(),
             earningsGrossFare: earning.grossFare,

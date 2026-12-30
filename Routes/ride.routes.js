@@ -40,18 +40,20 @@ const {
 const { destinationChangeLimiter } = require('../middleware/rateLimiter');
 
 const router = express.Router();
+const { authenticateBusiness, rejectProtectedBilling } = require('../middleware/gstBilling');
+router.use(rejectProtectedBilling);
 
 // Create a new ride
 // POST /rides
-router.post('/', createRide);
+router.post('/', authenticateBusiness, createRide);
 
 // Calculate fare
 // POST /rides/calculate-fare
-router.post('/calculate-fare', calculateFare);
+router.post('/calculate-fare', authenticateBusiness, calculateFare);
 
 // Calculate fare for all vehicle types
 // POST /rides/calculate-all-fares
-router.post('/calculate-all-fares', calculateAllFares);
+router.post('/calculate-all-fares', authenticateBusiness, calculateAllFares);
 
 // Get available hourly rental packages (public)
 // GET /rides/rental-packages

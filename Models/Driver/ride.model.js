@@ -6,6 +6,16 @@ const genOtp = () => String(randomInt(1000, 10000))
 
 const rideSchema = new mongoose.Schema(
   {
+    billingType: { type: String, enum: ['personal', 'business'], default: 'personal', immutable: true },
+    businessBillingSnapshot: { type: mongoose.Schema.Types.Mixed, select: false, immutable: true },
+    gstConfigSnapshot: { type: mongoose.Schema.Types.Mixed, select: false, immutable: true },
+    gstPlaceOfSupply: { type: String, immutable: true },
+    recipientStateCode: { type: String, immutable: true },
+    pickupStateCode: { type: String, immutable: true },
+    fareBeforeGst: Number,
+    invoiceAutomation: { type: Boolean, default: false },
+    invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice' },
+    taxSnapshot: mongoose.Schema.Types.Mixed,
     rider: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -704,6 +714,16 @@ rideSchema.pre('save', function (next) {
   next()
 })
 
+// Business recipient data is never included in generic ride/socket serialization.
+const redactBilling = (doc, ret) => {
+  delete ret.businessBillingSnapshot
+  delete ret.gstConfigSnapshot
+  return ret
+}
+rideSchema.set('toJSON', { transform: redactBilling })
+rideSchema.set('toObject', { transform: redactBilling })
+rideSchema.index({ rider: 1, billingType: 1, actualEndTime: -1 })
+rideSchema.index({ status: 1, invoiceAutomation: 1, invoiceId: 1 })
 const Ride = mongoose.model('Ride', rideSchema)
 
 module.exports = Ride

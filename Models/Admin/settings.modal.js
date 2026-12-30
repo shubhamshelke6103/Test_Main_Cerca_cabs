@@ -1,6 +1,10 @@
 const mongoose = require('mongoose');
 
 const SettingsSchema = new mongoose.Schema({
+    gstInvoicing: {
+        revision: { type: Number, default: 0 },
+        versions: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    },
     gst: {
         enabled: { type: Boolean, default: false },
         percentage: { type: Number, default: 3 },

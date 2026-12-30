@@ -34,7 +34,7 @@ const generateInvoicePdfBuffer = (invoice, logoPath) => new Promise((resolve, re
     logger.warn(`Invoice logo unavailable: ${logoPath || 'INVOICE_COMPANY_LOGO_PATH is not configured'}`)
   }
 
-  document.fillColor('#17324d').fontSize(18).font('Helvetica-Bold').text('RIDE INVOICE', right - 145, 112, { width: 145, align: 'right' })
+  document.fillColor('#17324d').fontSize(18).font('Helvetica-Bold').text(invoice.documentType || (invoice.gst ? 'TAX INVOICE' : 'RIDE INVOICE'), right - 145, 112, { width: 145, align: 'right' })
   document.moveTo(left, 145).lineTo(right, 145).lineWidth(1).strokeColor('#d6e0e8').stroke()
 
   const metaY = 162
@@ -77,7 +77,7 @@ const generateInvoicePdfBuffer = (invoice, logoPath) => new Promise((resolve, re
     ['Parking charges', fare.parkingCharges],
     ['Additional charges', fare.additionalCharges],
     ['Booking / platform fees', fare.bookingPlatformFees],
-    ['Discount / coupon', fare.discount === null ? null : -Math.abs(Number(fare.discount))],
+    ['Discount / coupon', fare.discount == null ? null : -Math.abs(Number(fare.discount))],
     ['Applicable taxes', fare.taxes]
   ].filter(([, amount]) => amount !== null && amount !== undefined)
   let rowY = 464
@@ -113,6 +113,39 @@ const generateInvoicePdfBuffer = (invoice, logoPath) => new Promise((resolve, re
 
   document.font('Helvetica').fontSize(8).fillColor('#617383')
     .text('This invoice reflects the final fare and trip details recorded for this ride.', left, 770, { width: 499, align: 'center' })
+  if (invoice.gst || invoice.business || invoice.rental) {
+    document.addPage()
+    document.fillColor('#17324d').font('Helvetica-Bold').fontSize(18).text(`CERCA | ${invoice.invoiceNumber}`)
+    document.moveDown().font('Helvetica').fontSize(10).fillColor('#172b3a')
+    const text = value => { document.text(String(value), { width: 499 }); document.moveDown(0.4) }
+    if (invoice.originalInvoiceNumber) text(`Original invoice: ${invoice.originalInvoiceNumber}; correction reason: ${invoice.noteReason}`)
+    text(`Supplier: ${company.name} | GSTIN: ${company.gstin || 'Not recorded'}`)
+    text(`${company.registeredAddress || ''} | ${invoice.supplierState || ''} (${invoice.supplierStateCode || ''}) ${invoice.supplierPinCode || ''}`)
+    if (invoice.business) {
+      const b = invoice.business
+      text(`Recipient: ${b.legalName} | GSTIN: ${b.gstin}`)
+      text(`${b.billingAddress}, ${b.state} (${b.stateCode}), PIN ${b.pinCode}`)
+      text(`Billing email: ${b.email}`)
+    }
+    if (invoice.rental) {
+      const r = invoice.rental
+      text(`Rental: ${r.package?.label || r.package?.code}`)
+      text(`Included: ${r.package?.includedKm} km / ${r.package?.durationMinutes} min; actual: ${r.actualKm} km / ${r.actualMinutes} min`)
+      text(`Overage: ${r.billing?.billableExtraKm || 0} km / ${r.billing?.billableExtraMinutes || 0} min; charges: ${money(r.billing?.extraDistanceFare || 0, currency)} / ${money(r.billing?.extraTimeFare || 0, currency)}`)
+    }
+    if (invoice.gst) {
+      const g = invoice.gst
+      text(`Place of supply (state code): ${g.placeOfSupply} | SAC: ${g.sac}`)
+      text(`Reverse charge: ${g.reverseCharge ? 'Yes' : 'No'} | Configuration version: ${g.version} | Prices: tax ${g.pricing}`)
+      text('Component | SAC | GST rate | Net value | GST | Total (INR)')
+      for (const line of g.lines) text(`${line.code} | ${line.sac} | ${(line.rateBps / 100).toFixed(2)}% | ${(line.netPaise / 100).toFixed(2)} | ${(line.taxPaise / 100).toFixed(2)} | ${(line.totalPaise / 100).toFixed(2)}`)
+      text(`Taxable: ${money(g.taxablePaise / 100, currency)}; non-taxable: ${money(g.nonTaxablePaise / 100, currency)}`)
+      for (const key of ['cgst', 'sgst', 'utgst', 'igst']) if (g[`${key}Paise`]) text(`${key.toUpperCase()}: ${money(g[`${key}Paise`] / 100, currency)}`)
+      text(`Final payable: ${money(g.totalPaise / 100, currency)}`)
+      text('This PDF is not an IRP-registered e-invoice. No IRN has been generated.')
+    }
+    if (invoice.declaration) text(invoice.declaration)
+  }
   document.end()
 })
 

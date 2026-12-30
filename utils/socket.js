@@ -1818,7 +1818,16 @@ function initializeSocket (server) {
           return
         }
 
-        const ride = await createRide(data)
+        const billingAuth = {}
+        if (data.billingType === 'business') {
+          const token = socket.handshake.auth?.token
+          const req = { headers: { authorization: socket.handshake.headers?.authorization || (token ? `Bearer ${token}` : '') } }
+          await new Promise((resolve, reject) => require('./userAuth').authenticateUser(req, {}, error => error ? reject(error) : resolve()))
+          billingAuth.userId = req.userId
+          data.rider = req.userId
+          data.riderId = req.userId
+        }
+        const ride = await createRide(data, billingAuth)
         logger.info(
           `Ride created - rideId: ${ride._id}, fare stored: ₹${ride.fare}, distance: ${ride.distanceInKm}km`
         )
@@ -5194,7 +5203,7 @@ async function storeRideEarnings (ride, retryCount = 0) {
 
     const RideModel = require('../Models/Driver/ride.model')
     const ridePaymentLean = await RideModel.findById(rideId)
-      .select('fare paymentMethod paymentStatus')
+      .select('fare taxSnapshot paymentMethod paymentStatus')
       .lean()
 
     // Check if earnings already stored (prevent duplicates)
@@ -5207,7 +5216,8 @@ async function storeRideEarnings (ride, retryCount = 0) {
       return
     }
 
-    const grossFare = ridePaymentLean?.fare ?? ride.fare ?? 0
+    const gst = ridePaymentLean?.taxSnapshot || ride.taxSnapshot
+    const grossFare = gst ? gst.netFarePaise / 100 : (ridePaymentLean?.fare ?? ride.fare ?? 0)
 
     logger.info(
       `[Fare Tracking] storeRideEarnings - rideId: ${rideId}, grossFare: ₹${grossFare}, splitFormula: platformFee = 5 + ((fare - 100) / 100), driverEarning = fare - platformFee`
@@ -5240,7 +5250,8 @@ async function storeRideEarnings (ride, retryCount = 0) {
 
     if (isRentalRide(ride) && ride.rentalPackage?.baseFare != null) {
       const rentalConfig = getRentalConfig(settingsForSplit || {})
-      const rentalBaseFare = Math.min(grossFare, Number(ride.rentalPackage.baseFare) || grossFare)
+      const gstRentalBase = gst?.lines?.find(line => line.code === 'rentalBase')?.netPaise
+      const rentalBaseFare = Math.min(grossFare, gstRentalBase != null ? gstRentalBase / 100 : (Number(ride.rentalPackage.baseFare) || grossFare))
       const rentalOverageFare = Math.max(0, Math.round((grossFare - rentalBaseFare) * 100) / 100)
       const rentalSplit = computeRentalEarningsSplit({
         baseFare: rentalBaseFare,
@@ -5298,6 +5309,7 @@ async function storeRideEarnings (ride, retryCount = 0) {
       driverId: driverId,
       riderId: riderId,
       grossFare: grossFare,
+      ...(gst ? { customerGstPaise: gst.taxPaise, customerTotalPaise: gst.totalPaise, gstLiabilityModel: gst.liabilityModel } : {}),
       platformFee: roundedPlatformFee,
       driverEarning: roundedDriverEarning,
       rideDate: ride.actualEndTime || ride.updatedAt || new Date(),
